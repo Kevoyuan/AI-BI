@@ -24,6 +24,10 @@ Most of the unusual shape of this codebase comes from three external
 constraints, not from preference. Full reasoning in
 [`docs/decisions.md`](docs/decisions.md).
 
+<p align="center">
+  <img src="docs/images/constraint_decisions.svg" alt="How three external constraints shaped the architecture: a 15-second gateway ceiling, no SSE to the mini program, and an agent that can loop or hang" width="100%" />
+</p>
+
 **1. A 15-second gateway ceiling.** WeChat's `callContainer` gateway aborts
 requests at ~15s with error `102002`. A cold dashboard call has to log in to the
 POS system, download six reports, parse Excel, and hit the weather API — far

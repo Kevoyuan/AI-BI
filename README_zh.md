@@ -20,6 +20,10 @@ Python 函数里。** 模型只在参数化工具之间做选择，不执行任�
 这个代码库里大部分「看起来奇怪」的设计，都来自三个外部约束，而不是偏好。
 完整推理见 [`docs/decisions.md`](docs/decisions.md)。
 
+<p align="center">
+  <img src="docs/images/constraint_decisions.svg" alt="三个外部约束如何决定架构形态：网关 15 秒硬超时、小程序无法消费 SSE、模型可能循环或挂起" width="100%" />
+</p>
+
 **1. 网关 15 秒硬超时。** 微信 `callContainer` 网关约 15 秒中断请求（错误码
 `102002`）。一次冷启动的看板请求要登录 POS、下载六份报表、解析 Excel、再调气象
 接口——远超这个预算。所以缓存从不阻塞请求：命中 `ready` 或 `stale` 都立即返回并

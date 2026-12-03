@@ -1,0 +1,176 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="900" viewBox="0 0 1200 900" role="img" aria-labelledby="ctitle cdesc">
+  <title id="ctitle">AI-BI constraint-driven architecture decisions</title>
+  <desc id="cdesc">Three external constraints from the WeChat Cloud Hosting gateway and how each one forced a specific design: stale-while-revalidate caching with 202 polling, an async job queue for streaming-hostile clients, and bounded agent execution where failures become data.</desc>
+
+  <defs>
+    <marker id="carrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#64748b"/>
+    </marker>
+    <marker id="carrow-red" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="strokeWidth">
+      <path d="M0,0 L8,4 L0,8 Z" fill="#dc2626"/>
+    </marker>
+    <filter id="cshadow" x="-4%" y="-4%" width="108%" height="112%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+    <style>
+      .ctitle { font: 700 26px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
+      .csubtitle { font: 400 13px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #475569; }
+      .cgroup { fill: #ffffff; stroke: #dbe3ef; stroke-width: 1.5; filter: url(#cshadow); }
+      .cgroup-title { font: 700 12px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #334155; letter-spacing: .5px; }
+      .ccard { fill: #f8fafc; stroke: #d7e0ec; stroke-width: 1.2; }
+      .ccard-red { fill: #fef2f2; stroke: #fecaca; stroke-width: 1.2; }
+      .ccard-amber { fill: #fffbeb; stroke: #fde68a; stroke-width: 1.2; }
+      .ccard-blue { fill: #eff6ff; stroke: #bfdbfe; stroke-width: 1.2; }
+      .ccard-green { fill: #ecfdf5; stroke: #a7f3d0; stroke-width: 1.2; }
+      .ccard-purple { fill: #f5f3ff; stroke: #ddd6fe; stroke-width: 1.2; }
+      .chead { font: 700 13px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
+      .cbody { font: 400 11.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #475569; }
+      .cmono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #334155; }
+      .csmall { font: 400 10.5px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #64748b; }
+      .clabel { font: 600 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #64748b; letter-spacing: .3px; }
+      .cedge { fill: none; stroke: #64748b; stroke-width: 1.5; marker-end: url(#carrow); }
+      .cedge-red { fill: none; stroke: #dc2626; stroke-width: 1.5; stroke-dasharray: 4 3; marker-end: url(#carrow-red); }
+    </style>
+  </defs>
+
+  <rect width="1200" height="900" fill="#ffffff"/>
+
+  <text class="ctitle" x="40" y="46">How three external constraints shaped the architecture</text>
+  <text class="csubtitle" x="40" y="68">Nothing below was a style preference. Each design exists because the WeChat Cloud Hosting gateway left no alternative.</text>
+
+  <!-- ================= ROW 1: 15s gateway ceiling ================= -->
+  <rect class="cgroup" x="40" y="92" width="1120" height="212" rx="12"/>
+  <text class="cgroup-title" x="60" y="116">CONSTRAINT 1 · THE GATEWAY ABORTS EVERY REQUEST AT ~15 SECONDS (ERROR 102002)</text>
+
+  <rect class="ccard-red" x="60" y="132" width="248" height="152" rx="8"/>
+  <text class="chead" x="76" y="154">A cold call cannot fit</text>
+  <text class="cbody" x="76" y="176">One dashboard request has to:</text>
+  <text class="cmono" x="76" y="196">1. log in to the POS system</text>
+  <text class="cmono" x="76" y="214">2. download six reports</text>
+  <text class="cmono" x="76" y="232">3. parse the Excel files</text>
+  <text class="cmono" x="76" y="250">4. call the weather API</text>
+  <text class="csmall" x="76" y="272">Comfortably beyond the budget.</text>
+
+  <path class="cedge" d="M316 208 L352 208"/>
+  <text class="clabel" x="320" y="200">SO</text>
+
+  <rect class="ccard-blue" x="360" y="132" width="380" height="152" rx="8"/>
+  <text class="chead" x="376" y="154">The cache never blocks a request</text>
+  <text class="cbody" x="376" y="176">Three observable states, none of which waits:</text>
+
+  <rect class="ccard-green" x="376" y="188" width="112" height="40" rx="6"/>
+  <text class="cmono" x="388" y="205">ready</text>
+  <text class="csmall" x="388" y="220">served as-is</text>
+
+  <rect class="ccard-amber" x="496" y="188" width="124" height="40" rx="6"/>
+  <text class="cmono" x="508" y="205">stale</text>
+  <text class="csmall" x="508" y="220">returned now,</text>
+  <text class="csmall" x="508" y="232">refresh behind</text>
+
+  <rect class="ccard" x="628" y="188" width="112" height="40" rx="6"/>
+  <text class="cmono" x="640" y="205">building</text>
+  <text class="csmall" x="640" y="220">HTTP 202,</text>
+  <text class="csmall" x="640" y="232">client polls</text>
+
+  <text class="csmall" x="376" y="252">Startup prewarm builds hot queries in a background thread,</text>
+  <text class="csmall" x="376" y="268">so the first user request usually finds data already there.</text>
+
+  <path class="cedge" d="M748 208 L784 208"/>
+
+  <rect class="ccard-purple" x="792" y="132" width="348" height="152" rx="8"/>
+  <text class="chead" x="808" y="154">Three limits keep it from degrading</text>
+  <text class="cmono" x="808" y="178">MIN_REBUILD_INTERVAL   60 s</text>
+  <text class="csmall" x="808" y="194">no refresh storms; protects POS quota</text>
+  <text class="cmono" x="808" y="216">SYNC_BUILD_WAIT         8 s</text>
+  <text class="csmall" x="808" y="232">first request blocks this long, then 202</text>
+  <text class="cmono" x="808" y="254">MAX_ENTRIES            32</text>
+  <text class="csmall" x="808" y="270">keys hold arbitrary date ranges, so bounded</text>
+
+  <!-- ================= ROW 2: no streaming ================= -->
+  <rect class="cgroup" x="40" y="324" width="1120" height="212" rx="12"/>
+  <text class="cgroup-title" x="60" y="348">CONSTRAINT 2 · THE SAME GATEWAY CANNOT CONSUME AN SSE STREAM</text>
+
+  <rect class="ccard-red" x="60" y="364" width="248" height="152" rx="8"/>
+  <text class="chead" x="76" y="386">Two clients, one backend</text>
+  <text class="cbody" x="76" y="408">A full model answer routinely</text>
+  <text class="cbody" x="76" y="424">exceeds 15 seconds, and the</text>
+  <text class="cbody" x="76" y="440">gateway protocol cannot carry</text>
+  <text class="cbody" x="76" y="456">a token stream to the mini</text>
+  <text class="cbody" x="76" y="472">program at all.</text>
+  <text class="csmall" x="76" y="496">WebSocket is not an option either:</text>
+  <text class="csmall" x="76" y="510">no upgrade path to the container.</text>
+
+  <path class="cedge" d="M316 440 L352 440"/>
+  <text class="clabel" x="320" y="432">SO</text>
+
+  <rect class="ccard-blue" x="360" y="364" width="182" height="152" rx="8"/>
+  <text class="chead" x="376" y="386">Browser</text>
+  <text class="cmono" x="376" y="408">POST /api/ai/chat</text>
+  <text class="cbody" x="376" y="428">Server-Sent Events.</text>
+  <text class="cbody" x="376" y="446">Tokens render as they</text>
+  <text class="cbody" x="376" y="462">are produced.</text>
+  <text class="csmall" x="376" y="488">stream_mode="messages"</text>
+  <text class="csmall" x="376" y="504">AIMessageChunk forwarded</text>
+
+  <rect class="ccard-amber" x="556" y="364" width="184" height="152" rx="8"/>
+  <text class="chead" x="572" y="386">Mini program</text>
+  <text class="cmono" x="572" y="408">POST /api/ai/chat-json</text>
+  <text class="cbody" x="572" y="428">202 + jobId, then poll</text>
+  <text class="cmono" x="572" y="446">GET /api/ai/result</text>
+  <text class="cbody" x="572" y="466">Work runs in a background</text>
+  <text class="cbody" x="572" y="482">thread; nothing blocks.</text>
+  <text class="csmall" x="572" y="504">Retries on 102002 and jitter</text>
+
+  <path class="cedge" d="M748 440 L784 440"/>
+
+  <rect class="ccard-purple" x="792" y="364" width="348" height="152" rx="8"/>
+  <text class="chead" x="808" y="386">Job registry: memory or shared file</text>
+  <text class="cmono" x="808" y="408">memory</text>
+  <text class="csmall" x="876" y="408">default; single process</text>
+  <text class="cmono" x="808" y="430">AI_JOB_STORE_DIR</text>
+  <text class="csmall" x="808" y="446">atomic os.replace, so any replica can</text>
+  <text class="csmall" x="808" y="460">answer a poll and jobs survive a restart</text>
+  <text class="csmall" x="808" y="484">Deliberately not Redis: the deployment already</text>
+  <text class="csmall" x="808" y="498">mounts a volume for the Parquet cache.</text>
+  <text class="csmall" x="808" y="512">Not transactional — job ids are per-process unique.</text>
+
+  <!-- ================= ROW 3: bounded agent ================= -->
+  <rect class="cgroup" x="40" y="556" width="1120" height="232" rx="12"/>
+  <text class="cgroup-title" x="60" y="580">CONSTRAINT 3 · A MODEL CAN LOOP, AND A TOOL CALL CAN HANG</text>
+
+  <rect class="ccard-red" x="60" y="596" width="248" height="152" rx="8"/>
+  <text class="chead" x="76" y="618">Two unbounded things</text>
+  <text class="cbody" x="76" y="640">A single POS month download is</text>
+  <text class="cbody" x="76" y="656">eleven HTTP calls. Each has a</text>
+  <text class="cbody" x="76" y="672">socket timeout, but the aggregate</text>
+  <text class="cbody" x="76" y="688">has none — one refresh can hold</text>
+  <text class="cbody" x="76" y="704">a tool thread for minutes.</text>
+  <text class="csmall" x="76" y="726">The model timeout does not cover this:</text>
+  <text class="csmall" x="76" y="740">the model call already returned.</text>
+
+  <path class="cedge" d="M316 672 L352 672"/>
+  <text class="clabel" x="320" y="664">SO</text>
+
+  <rect class="ccard-blue" x="360" y="596" width="380" height="152" rx="8"/>
+  <text class="chead" x="376" y="618">Three independent bounds</text>
+  <text class="cmono" x="376" y="642">AI_TOOL_TIMEOUT_SECONDS    90</text>
+  <text class="csmall" x="376" y="658">per-tool deadline via asyncio.wait_for</text>
+  <text class="cmono" x="376" y="682">AI_MAX_CONCURRENT_TOOLS     4</text>
+  <text class="csmall" x="376" y="698">BoundedSemaphore held inside the worker thread</text>
+  <text class="cmono" x="376" y="722">AI_MAX_GRAPH_STEPS         12</text>
+  <text class="csmall" x="376" y="738">recursion_limit; GraphRecursionError caught</text>
+
+  <path class="cedge" d="M748 672 L784 672"/>
+
+  <rect class="ccard-purple" x="792" y="596" width="348" height="152" rx="8"/>
+  <text class="chead" x="808" y="618">Every failure becomes data</text>
+  <text class="cbody" x="808" y="640">Timeout, slot rejection, or an exception</text>
+  <text class="cbody" x="808" y="656">inside the tool all return the same shape:</text>
+  <rect class="ccard" x="808" y="668" width="316" height="26" rx="5"/>
+  <text class="cmono" x="818" y="685">{"tool": ..., "ok": false, "error": ...}</text>
+  <text class="csmall" x="808" y="712">ToolNode propagates an arbitrary exception, which</text>
+  <text class="csmall" x="808" y="726">aborts the whole answer. Returning data instead lets</text>
+  <text class="csmall" x="808" y="740">the model explain what happened and suggest a retry.</text>
+
+  <text class="csmall" x="40" y="822">Full reasoning, rejected alternatives, and costs: docs/decisions.md (ADR-2, ADR-3, ADR-4)</text>
+</svg>
