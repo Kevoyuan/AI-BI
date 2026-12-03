@@ -159,7 +159,7 @@ def test_daily_profit_ignores_operation_management_ratio():
         sales,
         pd.DataFrame(),
         pd.DataFrame(),
-        {"原料成本比": 0.4, "运营管理": 0.9, "固定支出": 100},
+        {"原料成本比": 0.4, "运营管理": 0.9, "固定支出": 3000},
     )
 
     assert daily.loc[0, "净利润估算"] == 500
@@ -204,7 +204,7 @@ def test_weather_daily_returns_history_without_income_analysis():
         WeatherApiResult(
             data=weather_data,
             status="available",
-            message="已获取虎门今日天气",
+            message="已获取示范区今日天气",
         ),
     )
 
@@ -216,6 +216,8 @@ def test_weather_daily_returns_history_without_income_analysis():
     assert result["latest"]["windSpeedMax"] == 22
     assert len(result["days"]) == 2
     assert result["days"][1]["date"] == "2026-08-07"
+    assert "today" in result
+    assert "tomorrow" in result
     assert "analysis" not in result
     assert "rainComparison" not in result
     assert "correlations" not in result
@@ -255,7 +257,7 @@ def test_build_weather_sales_correlation():
     weather = WeatherApiResult(
         data=weather_data,
         status="available",
-        message="已获取虎门天气",
+        message="已获取示范区天气",
     )
 
     res = _build_weather_sales(daily, weather)

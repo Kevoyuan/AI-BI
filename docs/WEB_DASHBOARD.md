@@ -4,7 +4,7 @@
 
 `web_dashboard/` 是项目当前唯一的主经营 Dashboard。它由 `web_dashboard_server.py` 提供静态资源和同源 JSON API，实时业务数据来自银豹 Web 后台导出。
 
-旧版 Streamlit 不是主入口，也不应承接新的 Dashboard 功能。需要兼容旧分析页面时，请参考 [LEGACY_STREAMLIT.md](LEGACY_STREAMLIT.md)。
+旧版 Streamlit 入口和 `pages/` 目录已移除。当前仓库只有这一套 Web Dashboard；新增功能应直接接入现有 API 和前端。
 
 ## 启动
 
@@ -17,7 +17,7 @@ python3 web_dashboard_server.py --host 127.0.0.1 --port 8600
 
 访问 <http://localhost:8600>。`/` 和 `/dashboard` 都返回主页面。
 
-服务默认监听 `0.0.0.0`。仅在本机使用时应显式传入 `--host 127.0.0.1`；需要局域网访问时才绑定到可外部访问的地址。
+服务默认监听 `127.0.0.1`。需要局域网访问时必须显式传入 `--host 0.0.0.0`；本地服务没有终端用户鉴权，不应直接暴露到不可信网络。
 
 当前服务器没有终端用户登录或 TLS；但数据进入 Dashboard 前会经过隐私边界处理，会员、交易、支付、员工和门店标识会替换为合成占位值。公开仓库内置的预热缓存不包含真实凭据或原始个人标识。若配置真实银豹凭据用于本地开发，仍应只在受信任的本机使用，并在正式部署前增加鉴权、HTTPS、访问控制和日志审计。
 
@@ -91,16 +91,19 @@ AI 助手使用同源 SSE 返回流式事件。浏览器会话是历史记录的
 
 事件类型包括 `token`、工具调用时的 `status`、回答结束前的 `usage` 和 `[DONE]`。`usage` 包含输入/输出 Token、缓存命中、价格版本、估算成本和缓存节省金额。LLM 超时与费率可通过 `DEEPSEEK_TIMEOUT_SECONDS`、`DEEPSEEK_MAX_RETRIES`、`DEEPSEEK_INPUT_USD_PER_MILLION`、`DEEPSEEK_CACHED_INPUT_USD_PER_MILLION`、`DEEPSEEK_OUTPUT_USD_PER_MILLION` 和 `DEEPSEEK_PRICE_VERSION` 配置。
 
+请求体上限由 `MAX_REQUEST_BODY_BYTES` 控制，默认 512 KiB，超限返回 HTTP 413。整个 AI 流的总时限由 `AI_STREAM_TIMEOUT_SECONDS` 控制，默认 180 秒；设为 0 可关闭。超时或内部异常只返回通用错误事件，不把异常堆栈或内部路径写给浏览器。
+
 ## 缓存与刷新
 
 系统有两层内存缓存：
 
 | 层级 | 默认 TTL | 内容 |
 |---|---:|---|
-| HTTP payload | 300 秒 | 某个查询范围的完整 Dashboard JSON |
-| 银豹月度报表 | 600 秒 | 解析后的月度 DataFrame 集合 |
+| HTTP payload | 900 秒 | 某个查询范围的完整 Dashboard JSON |
+| 当前月 POS 报表 | 6 小时 | 解析后的月度 DataFrame 集合 |
+| 历史月 POS 报表 | 30 天 | 解析后的月度 DataFrame 集合 |
 
-`refresh=1` 会跳过 payload 缓存并清空月度报表缓存，然后重新从银豹下载。缓存仅存在于当前 Python 进程，重启服务会全部清空。
+`refresh=1` 会跳过 HTTP payload 缓存并请求刷新月度数据；月度层仍有 6 小时强制刷新下限和配额保护。HTTP payload 缓存最多保留 `POSPAL_DASHBOARD_CACHE_MAX_ENTRIES` 个条目，默认 64。缓存仅存在于当前 Python 进程，重启服务会全部清空。
 
 ## 数据与财务口径
 
@@ -108,7 +111,7 @@ AI 助手使用同源 SSE 返回流式事件。浏览器会话是历史记录的
 - 下载文件只存在于临时目录，解析完成后自动清理。
 - 主 Dashboard 不把实时销售、报损、储值和明细写入月度 SQLite 数据库。
 - 净利润路径会合并 `database/` 下所有月度数据库的 `financial` 行，取最后一行固定支出、第一行原料成本比和运营管理比；参数不是按查询月份选择。
-- 当前实现要求至少有一个可读取且包含 `financial` 表的数据库。完全没有数据库时，`modules.database` 会调用 `st.stop()`，HTTP 请求可能中止，而不是返回零成本估算。
+- 本地财务参数优先读取可用数据库的 `financial` 表；没有可用表时，`modules.financial` 会使用内置默认值。Vercel 环境改用 `DASHBOARD_FIXED_COST`、`DASHBOARD_RAW_MATERIAL_RATIO` 和 `DASHBOARD_OPERATING_RATIO`，不读取 SQLite。
 - 净利润是经营估算，不等同于最终会计利润。
 - 自定义日期范围是包含开始日和结束日的闭区间。
 

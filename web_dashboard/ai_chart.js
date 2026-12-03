@@ -1,5 +1,5 @@
 /**
- * Boulangerie Ledger — AI chart renderer on ECharts (vendored locally).
+ * AI-BI — AI chart renderer on ECharts (vendored locally).
  *
  * The AI assistant emits a fenced block in its answer; the frontend parses it
  * and mounts an interactive ECharts instance (tooltip / dataZoom / legend).

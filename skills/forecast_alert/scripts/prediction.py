@@ -20,7 +20,7 @@ def predict_tomorrow(sales_detail_df, anchor_date=None):
     """
     df = sales_detail_df.copy()
     df['日期'] = pd.to_datetime(df['日期'])
-    df['星期'] = df['日期'].dt.dayofweek
+    df['星期'] = df['日期'].dt.day_of_week
 
     if anchor_date is not None:
         anchor_dt = pd.to_datetime(anchor_date).date()

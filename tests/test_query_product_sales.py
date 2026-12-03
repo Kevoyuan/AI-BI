@@ -1,4 +1,4 @@
-"""Regression tests for the bllz-derived single-product analysis path."""
+"""Regression tests for the single-product analysis path."""
 from datetime import date
 import sys
 

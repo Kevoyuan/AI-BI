@@ -62,7 +62,7 @@ class PospalOpenApiClient:
     def _headers(self, body: str) -> Dict[str, str]:
         headers = {
             "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "bllz-analytics/1.0",
+            "User-Agent": "retail-bi/1.0",
         }
 
         if self.config.signature_version == "v3":

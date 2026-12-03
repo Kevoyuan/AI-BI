@@ -6,14 +6,140 @@ ranges, run parameterized analyses, or query a specific product when needed.
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
-import math
 import os
 import re
+import threading
 from datetime import date, datetime, timezone
 from typing import Annotated, Any, AsyncGenerator, Dict, List, Sequence, Tuple, TypedDict
+from zoneinfo import ZoneInfo
 
 logger = logging.getLogger("ai_assistant")
+
+DEEPSEEK_PRICING_VERSION = "2026-08-17"
+DEEPSEEK_MODEL_VERSIONS = {
+    "deepseek-flash": "DeepSeek-Flash",
+    "deepseek-v4-flash": "DeepSeek-V4-Flash-0731",
+    "deepseek-v4-pro": "DeepSeek-V4-Pro-0813",
+}
+# 官方价格，人民币 / 百万 tokens。历史记录会保存当次价格快照。
+DEEPSEEK_PRICING_CNY_PER_MILLION = {
+    "deepseek-flash": {
+        "off_peak": {"cache_hit": 0.05, "cache_miss": 1.5, "output": 4.5},
+        "peak": {"cache_hit": 0.10, "cache_miss": 3.0, "output": 9.0},
+    },
+    "deepseek-v4-flash": {
+        "off_peak": {"cache_hit": 0.05, "cache_miss": 1.5, "output": 4.5},
+        "peak": {"cache_hit": 0.10, "cache_miss": 3.0, "output": 9.0},
+    },
+    "deepseek-v4-pro": {
+        "off_peak": {"cache_hit": 0.15, "cache_miss": 4.5, "output": 13.5},
+        "peak": {"cache_hit": 0.30, "cache_miss": 9.0, "output": 27.0},
+    },
+}
+
+
+def _configured_model() -> str:
+    return os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
+
+
+def _pricing_period(at: datetime | None = None) -> str:
+    """Return DeepSeek's price period using Beijing time."""
+    moment = at or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    beijing = moment.astimezone(ZoneInfo("Asia/Shanghai"))
+    is_peak = (9 <= beijing.hour < 12) or (14 <= beijing.hour < 18)
+    return "peak" if is_peak else "off_peak"
+
+
+def _extract_chunk_usage(chunk: Any) -> Dict[str, Any] | None:
+    """Normalize LangChain/DeepSeek usage metadata from a final stream chunk."""
+    usage = getattr(chunk, "usage_metadata", None) or {}
+    if not usage:
+        return None
+    input_tokens = int(usage.get("input_tokens") or 0)
+    output_tokens = int(usage.get("output_tokens") or 0)
+    details = usage.get("input_token_details") or {}
+    cache_hit_tokens = int(
+        details.get("cache_read")
+        or details.get("cache_hit")
+        or usage.get("prompt_cache_hit_tokens")
+        or 0
+    )
+    cache_hit_tokens = max(0, min(cache_hit_tokens, input_tokens))
+    response = getattr(chunk, "response_metadata", None) or {}
+    return {
+        "inputTokens": input_tokens,
+        "cacheHitTokens": cache_hit_tokens,
+        "cacheMissTokens": max(0, input_tokens - cache_hit_tokens),
+        "outputTokens": output_tokens,
+        "totalTokens": int(usage.get("total_tokens") or input_tokens + output_tokens),
+        "model": response.get("model_name") or _configured_model(),
+    }
+
+
+def _build_usage_summary(
+    usages: Sequence[Dict[str, Any]], at: datetime | None = None
+) -> Dict[str, Any] | None:
+    if not usages:
+        return None
+    moment = at or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    model = str(usages[-1].get("model") or _configured_model())
+    period = _pricing_period(moment)
+    model_prices = DEEPSEEK_PRICING_CNY_PER_MILLION.get(model)
+    rates = (
+        model_prices
+        or DEEPSEEK_PRICING_CNY_PER_MILLION.get(_configured_model())
+        or DEEPSEEK_PRICING_CNY_PER_MILLION["deepseek-flash"]
+    )[period]
+    input_tokens = sum(int(u.get("inputTokens") or 0) for u in usages)
+    hit_tokens = sum(int(u.get("cacheHitTokens") or 0) for u in usages)
+    miss_tokens = sum(int(u.get("cacheMissTokens") or 0) for u in usages)
+    output_tokens = sum(int(u.get("outputTokens") or 0) for u in usages)
+    cost = (
+        hit_tokens * rates["cache_hit"]
+        + miss_tokens * rates["cache_miss"]
+        + output_tokens * rates["output"]
+    ) / 1_000_000
+    savings = hit_tokens * (rates["cache_miss"] - rates["cache_hit"]) / 1_000_000
+    return {
+        "timestamp": moment.astimezone(timezone.utc).isoformat(),
+        "model": model,
+        "modelVersion": DEEPSEEK_MODEL_VERSIONS.get(model, model),
+        "pricingVersion": DEEPSEEK_PRICING_VERSION,
+        "pricingPeriod": period,
+        "currency": "CNY",
+        "estimated": True,
+        "calls": len(usages),
+        "inputTokens": input_tokens,
+        "cacheHitTokens": hit_tokens,
+        "cacheMissTokens": miss_tokens,
+        "outputTokens": output_tokens,
+        "totalTokens": input_tokens + output_tokens,
+        "pricesCnyPerMillion": dict(rates),
+        "estimatedCostCny": round(cost, 8),
+        "cacheSavingsCny": round(savings, 8),
+    }
+
+
+def get_ai_cost_config() -> Dict[str, Any]:
+    """Public, non-secret model and current-price metadata for the dashboard."""
+    model = _configured_model()
+    period = _pricing_period()
+    prices = DEEPSEEK_PRICING_CNY_PER_MILLION.get(model, {}).get(period)
+    return {
+        "model": model,
+        "modelVersion": DEEPSEEK_MODEL_VERSIONS.get(model, model),
+        "pricingVersion": DEEPSEEK_PRICING_VERSION,
+        "pricingPeriod": period,
+        "currency": "CNY",
+        "pricesCnyPerMillion": prices,
+    }
 
 try:
     from langchain_core.messages import (
@@ -23,10 +149,11 @@ try:
         HumanMessage,
         SystemMessage,
     )
-    from langchain_core.tools import tool
+    from langchain_core.tools import StructuredTool, tool
     from langchain_openai import ChatOpenAI
     from langgraph.checkpoint.memory import MemorySaver
-    from langgraph.graph import START, StateGraph
+    from langgraph.errors import GraphRecursionError
+    from langgraph.graph import END, START, StateGraph
     from langgraph.graph.message import add_messages
     from langgraph.prebuilt import ToolNode, tools_condition
 except Exception as exc:  # pragma: no cover - import guard
@@ -34,7 +161,7 @@ except Exception as exc:  # pragma: no cover - import guard
     raise
 
 
-SYSTEM_TEMPLATE = """你是一家连锁烘焙/餐饮门店（AI-BI 智能商业分析平台）的资深经营分析专家与智能决策助手。
+SYSTEM_TEMPLATE = """你是一家示范城市示范区面包店的经营分析助手。
 下面是你当前正在查看的看板数据快照。请用简洁、可执行的中文回答店主的问题：
 - 解释指标含义与变化
 - 指出异常、风险与机会
@@ -70,11 +197,11 @@ SYSTEM_TEMPLATE = """你是一家连锁烘焙/餐饮门店（AI-BI 智能商业�
 - date_spec 与 fetch_pospal_data 相同；结果可直接转成 chart spec 出图。
 
 【单品明细查询工具】
-你有专门查询单品的工具 query_product_sales(product_name="...", date_spec=..., by_barcode=True)。
-- 当店主询问**某个具体商品、单品名称或单品表现**（例如“马卡龙这两个月卖得怎么样”、“生吐司最近销量”）时，**必须优先调用 query_product_sales**。
-- 严禁仅凭下方看板快照（会截断商品榜单）或 ABC 汇总就断言某个具体单品的真实全量销量。
-- 工具会按商品条码自动合并同一商品改名前后的名称，并返回名称/条码拆分、月度走势及报损情况。
-- 若 has_name_alias=True，应清晰说明总销量以及名称变迁，并结合报损给出销售或备货建议。
+你有一个专门查询单品的工具 query_product_sales(product_name="...", date_spec=..., by_barcode=True)。
+- 当店主询问**某个具体商品、单品名称、品类单品**（例如“马卡龙这两个月卖得怎么样”、“生吐司最近销量”、“开心果蛋糕卖了多少”等）时，**必须优先调用 query_product_sales**！
+- **严禁仅凭下方看板快照（仅含 TOP 8 和后 10 名滞销）或 ABC 分析就断言单品销量！** 看板快照和 ABC 分析会截断腰部商品，无法准确反映单品真实全量数据。
+- 该工具已自动根据商品条码将改名前后的名称合并统计，并返回条码拆解明细、月度走势及报损情况。
+- 回答时，若检测到改名（has_name_alias=True），应向店主清晰说明总销量以及改名变迁历史，并结合报损情况给出具体销售或备货建议。
 
 【工具调用行为规范】
 1. 需要调用工具时，直接发起工具调用，不要同时输出“正在查询”等占位文本。
@@ -145,9 +272,9 @@ def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
 
     meta = payload.get("meta") or {}
     range_str = str(meta.get("range") or "")
-    generated_at = str(meta.get("generatedAt") or "")
-    if range_str and generated_at:
-        cached = _CONTEXT_CACHE.get((range_str, generated_at))
+    gen_at = str(meta.get("generatedAt") or "")
+    if range_str and gen_at:
+        cached = _CONTEXT_CACHE.get((range_str, gen_at))
         if cached is not None:
             return cached
 
@@ -217,10 +344,10 @@ def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
         parts.append(f"### 滞销商品：{text}")
 
     result = "\n".join(parts)
-    if range_str and generated_at:
+    if range_str and gen_at:
         if len(_CONTEXT_CACHE) >= _MAX_CONTEXT_CACHE:
             _CONTEXT_CACHE.pop(next(iter(_CONTEXT_CACHE)))
-        _CONTEXT_CACHE[(range_str, generated_at)] = result
+        _CONTEXT_CACHE[(range_str, gen_at)] = result
     return result
 
 
@@ -317,7 +444,11 @@ def fetch_pospal_data(
     from modules.pospal_live_data import archive_month
 
     query = _parse_date_spec(date_spec)
-    payload = get_dashboard_payload(query, force_refresh=bool(refresh))
+    # allow_stale keeps this inside the WeChat gateway budget: an expired local
+    # copy is returned immediately instead of blocking on a PosPal download.
+    payload = get_dashboard_payload(
+        query, force_refresh=bool(refresh), allow_stale=not refresh
+    )
     if archive:
         for year, month in _covered_months(query):
             try:
@@ -437,7 +568,20 @@ def query_product_sales(
     date_spec: Any = None,
     by_barcode: bool = True,
 ) -> dict:
-    """精确/模糊查询特定商品的销售、改名同码合并、走势与报损数据。"""
+    """精确/模糊查询特定商品的销售流水、改名合并轨迹、销量走势与报损数据。
+
+    当店主询问某个具体商品（如“马卡龙这两个月卖得怎么样”、“生吐司最近销量”、“开心果蛋糕卖了多少”）
+    或具体单品的销售表现、走势、报损时，**必须优先调用此工具**，不要只用全店概览或宏观分析。
+    此工具会自动关联同条码改名前后的全部名称，合并计算全量真实销量。
+
+    Args:
+        product_name: 商品名称关键词（如"马卡龙"、"生吐司"、"开心果"等）。
+        date_spec: 时间范围，支持字典或字符串（如 "2026-08"、"2026-08~2026-09"、"month" 等；缺省默认近 60 天）。
+        by_barcode: 是否按商品条码自动合并同条码改名前后的商品（默认 True）。
+
+    Returns:
+        包含总销量、总实收、平均售价、条码改名明细、月份走势、报损情况等结构化字典。
+    """
     try:
         from modules.analysis_tools import query_product_sales as _query_sales
 
@@ -445,164 +589,173 @@ def query_product_sales(
     except Exception as exc:
         logger.warning("单品查询工具 query_product_sales 执行异常: %s", exc)
         return {"found": False, "error": f"单品查询异常: {exc}"}
-
-
 TOOLS = [fetch_pospal_data, run_analysis, query_product_sales]
 
 
-def _env_float(name: str, default: float) -> float:
+# --------------------------------------------------------------------------- #
+# Bounded tool execution
+# --------------------------------------------------------------------------- #
+# A single PosPal month download is eleven HTTP calls, each with its own socket
+# timeout (30-120 s). Every individual request is bounded, but the aggregate is
+# not: one `refresh=True` can occupy a tool thread for several minutes.
+# DEEPSEEK_TIMEOUT_SECONDS does not cover this — the model call has already
+# returned by the time ToolNode runs. These two limits bound the aggregate.
+TOOL_TIMEOUT_SECONDS = float(os.getenv("AI_TOOL_TIMEOUT_SECONDS", "90"))
+MAX_CONCURRENT_TOOLS = max(1, int(os.getenv("AI_MAX_CONCURRENT_TOOLS", "4")))
+_TOOL_QUEUE_WAIT_SECONDS = 5.0
+_TOOL_SLOTS = threading.BoundedSemaphore(MAX_CONCURRENT_TOOLS)
+
+
+class ToolBusyError(RuntimeError):
+    """Every tool slot is occupied, so the call was rejected instead of queued."""
+
+
+def _tool_failure(tool_name: str, message: str) -> Dict[str, Any]:
+    """Tool failures are returned, not raised.
+
+    ``ToolNode`` does not turn an arbitrary exception into a ``ToolMessage``: it
+    propagates, which aborts the whole answer and leaves the user with the
+    server's generic "AI 服务暂时不可用". Returning a structured failure lets the
+    model explain what happened, which is the behaviour the rest of this module
+    already uses (``run_analysis`` returns an ``error`` field too).
+    """
+    return {"tool": tool_name, "ok": False, "error": message}
+
+
+def _execute_guarded(fn, kwargs):
+    """Run the tool body holding a slot, so waiting threads stay bounded."""
+    if not _TOOL_SLOTS.acquire(timeout=_TOOL_QUEUE_WAIT_SECONDS):
+        raise ToolBusyError("分析服务繁忙，请稍后重试")
     try:
-        value = float(os.getenv(name, str(default)))
-        return value if math.isfinite(value) and value >= 0 else default
-    except (TypeError, ValueError):
-        return default
+        return fn(**kwargs)
+    finally:
+        _TOOL_SLOTS.release()
 
 
-def _configured_model() -> str:
-    return os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
+def _bounded(tool_obj):
+    """Same name, description, and JSON schema — plus a deadline and a slot.
+
+    ``StructuredTool`` keeps the synchronous body for ``.invoke()`` (tests and
+    any non-LangGraph caller) and uses the coroutine inside ``ToolNode``. Only
+    the async path is deadline-bounded: ``asyncio.wait_for`` cannot kill a
+    thread already inside the body, so the slot limit is what stops pile-up,
+    and the deadline is what stops the graph from waiting on it forever.
+    """
+
+    def _run(**kwargs):
+        return _execute_guarded(tool_obj.func, kwargs)
+
+    async def _arun(**kwargs):
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(_execute_guarded, tool_obj.func, kwargs),
+                timeout=TOOL_TIMEOUT_SECONDS or None,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(
+                "工具 %s 超过 %.0f 秒未返回，已中止等待",
+                tool_obj.name,
+                TOOL_TIMEOUT_SECONDS,
+            )
+            return _tool_failure(
+                tool_obj.name,
+                f"执行超过 {TOOL_TIMEOUT_SECONDS:.0f} 秒已中止，请缩小时间范围或稍后重试",
+            )
+        except ToolBusyError as exc:
+            logger.warning("工具 %s 被限流: %s", tool_obj.name, exc)
+            return _tool_failure(tool_obj.name, str(exc))
+        except Exception as exc:  # a broken tool must not abort the answer
+            logger.warning("工具 %s 执行异常: %s", tool_obj.name, exc)
+            return _tool_failure(tool_obj.name, f"执行异常: {exc}")
+
+    return StructuredTool.from_function(
+        func=_run,
+        coroutine=_arun,
+        name=tool_obj.name,
+        description=tool_obj.description,
+        args_schema=tool_obj.args_schema,
+    )
 
 
-def _pricing_period(at: datetime | None = None) -> str:
-    """DeepSeek peak pricing: weekdays 01:00-04:00 and 06:00-10:00 UTC."""
-    moment = at or datetime.now(timezone.utc)
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=timezone.utc)
-    utc = moment.astimezone(timezone.utc)
-    peak = utc.weekday() < 5 and ((1 <= utc.hour < 4) or (6 <= utc.hour < 10))
-    return "peak" if peak else "off_peak"
+# ToolNode and bind_tools use these; the module-level names stay as the plain
+# tools so `fetch_pospal_data.invoke({...})` remains directly testable.
+GRAPH_TOOLS = [_bounded(item) for item in TOOLS]
 
 
-_LLM_CACHE: Dict[Tuple[str, str, str, float, int], Any] = {}
-_BOUND_LLM_CACHE: Dict[Tuple[str, str, str, float, int], Tuple[Any, Any]] = {}
+# --------------------------------------------------------------------------- #
+# LLM
+# --------------------------------------------------------------------------- #
+_LLM_CACHE: Dict[Tuple[str, str, str, float], Any] = {}
+_BOUND_LLM_CACHE: Dict[Tuple[str, str, str, float], Any] = {}
 
 
 def clear_llm_cache() -> None:
+    """清空 LLM 实例与绑定工具缓存（用于测试或环境变量重置）。"""
     _LLM_CACHE.clear()
     _BOUND_LLM_CACHE.clear()
 
 
-def _llm_cache_key() -> Tuple[str, str, str, float, int]:
-    return (
-        os.getenv("DEEPSEEK_API_KEY", ""),
-        os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
-        _configured_model(),
-        max(1.0, _env_float("DEEPSEEK_TIMEOUT_SECONDS", 300.0)),
-        max(0, int(_env_float("DEEPSEEK_MAX_RETRIES", 2.0))),
-    )
+def _max_output_tokens() -> int:
+    """Per-call output cap. The prompt asks for a full diagnosis, so the old
+    hardcoded 1500 truncated answers mid-sentence."""
+    try:
+        return max(256, int(os.getenv("AI_MAX_OUTPUT_TOKENS", "4096")))
+    except (TypeError, ValueError):
+        return 4096
 
 
 def _build_llm() -> "ChatOpenAI":
-    api_key, base_url, model, timeout, max_retries = _llm_cache_key()
+    api_key = os.getenv("DEEPSEEK_API_KEY")
     if not api_key:
         raise RuntimeError("DEEPSEEK_API_KEY 未设置，AI 助手不可用")
-    cache_key = (api_key, base_url, model, timeout, max_retries)
+    base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+    model = _configured_model()
+    timeout = float(os.getenv("DEEPSEEK_TIMEOUT_SECONDS", "300"))
+    max_tokens = _max_output_tokens()
+    cache_key = (api_key, base_url, model, timeout, max_tokens)
+
     cached = _LLM_CACHE.get(cache_key)
     if cached is not None and type(cached) is ChatOpenAI:
         return cached
+
+    # DeepSeek's tool-calling is exposed via the OpenAI-compatible chat endpoint;
+    # bind_tools attaches the JSON schema and lets the model emit tool_calls.
     client = ChatOpenAI(
         model=model,
         api_key=api_key,
         base_url=base_url,
         streaming=True,
         temperature=0.3,
-        max_tokens=1500,
+        max_tokens=max_tokens,
         timeout=timeout,
-        max_retries=max_retries,
+        max_retries=1,
     )
     _LLM_CACHE[cache_key] = client
     return client
 
 
 def _get_bound_llm() -> Any:
+    """获取复用连接池的 ChatOpenAI 实例及工具绑定对象。"""
     llm = _build_llm()
-    cache_key = _llm_cache_key()
-    cached = _BOUND_LLM_CACHE.get(cache_key)
-    if cached is not None and cached[0] is llm:
-        return cached[1]
-    bound = llm.bind_tools(TOOLS)
+    api_key = os.getenv("DEEPSEEK_API_KEY", "")
+    base_url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")
+    model = _configured_model()
+    timeout = float(os.getenv("DEEPSEEK_TIMEOUT_SECONDS", "300"))
+    cache_key = (api_key, base_url, model, timeout, _max_output_tokens())
+
+    cached_entry = _BOUND_LLM_CACHE.get(cache_key)
+    if cached_entry is not None and cached_entry[0] is llm:
+        return cached_entry[1]
+
+    bound = llm.bind_tools(GRAPH_TOOLS)
     _BOUND_LLM_CACHE[cache_key] = (llm, bound)
     return bound
 
 
-def _extract_usage(chunk: AIMessageChunk) -> Dict[str, int]:
-    usage = getattr(chunk, "usage_metadata", None) or {}
-    response = getattr(chunk, "response_metadata", None) or {}
-    response_usage = response.get("token_usage") or response.get("usage") or {}
-
-    def integer(*values: Any) -> int:
-        for value in values:
-            try:
-                if value is not None:
-                    return max(0, int(value))
-            except (TypeError, ValueError):
-                continue
-        return 0
-
-    input_details = usage.get("input_token_details") or {}
-    prompt_details = response_usage.get("prompt_tokens_details") or {}
-    return {
-        "input_tokens": integer(
-            usage.get("input_tokens"),
-            usage.get("prompt_tokens"),
-            response_usage.get("input_tokens"),
-            response_usage.get("prompt_tokens"),
-        ),
-        "output_tokens": integer(
-            usage.get("output_tokens"),
-            usage.get("completion_tokens"),
-            response_usage.get("output_tokens"),
-            response_usage.get("completion_tokens"),
-        ),
-        "cached_input_tokens": integer(
-            input_details.get("cache_read"),
-            input_details.get("cached_tokens"),
-            prompt_details.get("cached_tokens"),
-            response_usage.get("cached_tokens"),
-        ),
-    }
-
-
-def _usage_summary(usage: Dict[str, int]) -> Dict[str, Any]:
-    """Return a stable token/cost ledger event for the frontend."""
-    model = _configured_model()
-    input_tokens = max(0, int(usage.get("input_tokens", 0)))
-    output_tokens = max(0, int(usage.get("output_tokens", 0)))
-    cached_tokens = min(input_tokens, max(0, int(usage.get("cached_input_tokens", 0))))
-    uncached_tokens = max(0, input_tokens - cached_tokens)
-
-    period = _pricing_period()
-    flash_defaults = {
-        "off_peak": {"input": 0.15, "cached": 0.003, "output": 0.60},
-        "peak": {"input": 0.30, "cached": 0.006, "output": 1.20},
-    }[period]
-    input_rate = _env_float("DEEPSEEK_INPUT_USD_PER_MILLION", flash_defaults["input"])
-    cached_rate = _env_float("DEEPSEEK_CACHED_INPUT_USD_PER_MILLION", flash_defaults["cached"])
-    output_rate = _env_float("DEEPSEEK_OUTPUT_USD_PER_MILLION", flash_defaults["output"])
-    input_cost = (uncached_tokens * input_rate + cached_tokens * cached_rate) / 1_000_000
-    uncached_cost = input_tokens * input_rate / 1_000_000
-    output_cost = output_tokens * output_rate / 1_000_000
-    return {
-        "model": model,
-        "inputTokens": input_tokens,
-        "cachedInputTokens": cached_tokens,
-        "outputTokens": output_tokens,
-        "totalTokens": input_tokens + output_tokens,
-        "cacheHit": cached_tokens > 0,
-        "costUsd": round(input_cost + output_cost, 8),
-        "cacheSavingsUsd": round(max(0.0, uncached_cost - input_cost), 8),
-        "priceVersion": os.getenv("DEEPSEEK_PRICE_VERSION", "2026-09-10"),
-        "pricingPeriod": period,
-        "ratesUsdPerMillion": {
-            "input": input_rate,
-            "cachedInput": cached_rate,
-            "output": output_rate,
-        },
-    }
-
-
 async def _answer_node(state: AIState) -> Dict[str, Any]:
     llm = _get_bound_llm()
-    messages: List[BaseMessage] = [SystemMessage(content=_build_system_prompt(state["context"]))]
+    system = _build_system_prompt(state["context"])
+    messages: List[BaseMessage] = [SystemMessage(content=system)]
     messages.extend(state["messages"])
     response = await llm.ainvoke(messages)
     return {"messages": [response]}
@@ -610,15 +763,22 @@ async def _answer_node(state: AIState) -> Dict[str, Any]:
 
 _CHECKPOINTER = MemorySaver()
 
+# One answer -> tools -> answer cycle costs two graph steps. 12 therefore caps
+# the loop at five tool rounds, which is generous for this toolset (a worst case
+# answer needs three) while still bounding a model that keeps re-calling a tool
+# that never returns what it wants. Without this, the default is 25 and a
+# runaway loop burns 25 model calls before LangGraph stops it.
+MAX_GRAPH_STEPS = max(2, int(os.getenv("AI_MAX_GRAPH_STEPS", "12")))
+
 
 def _build_graph(checkpointer: Any = None):
-    graph = StateGraph(AIState)
-    graph.add_node("answer", _answer_node)
-    graph.add_node("tools", ToolNode(TOOLS))
-    graph.add_edge(START, "answer")
-    graph.add_conditional_edges("answer", tools_condition)
-    graph.add_edge("tools", "answer")
-    return graph.compile(checkpointer=checkpointer)
+    g = StateGraph(AIState)
+    g.add_node("answer", _answer_node)
+    g.add_node("tools", ToolNode(GRAPH_TOOLS))
+    g.add_edge(START, "answer")
+    g.add_conditional_edges("answer", tools_condition)
+    g.add_edge("tools", "answer")
+    return g.compile(checkpointer=checkpointer)
 
 
 _GRAPH = None
@@ -653,57 +813,72 @@ async def stream_answer(
         messages.append(AIMessage(content=content) if role == "assistant" else HumanMessage(content=content))
     messages.append(HumanMessage(content=question))
 
-    use_checkpointer = bool(thread_id and not history)
-    if use_checkpointer:
+    # The browser persists and sends its own history. Use the LangGraph
+    # checkpointer only for callers that do not already provide history;
+    # combining both duplicates every previous turn and grows prompts quickly.
+    config: Dict[str, Any] = {"recursion_limit": MAX_GRAPH_STEPS}
+    if thread_id and not history:
         graph = get_graph(checkpointer=_CHECKPOINTER)
-        config = {"configurable": {"thread_id": thread_id}}
+        config["configurable"] = {"thread_id": thread_id}
     else:
         graph = get_graph()
-        config = None
 
     tool_signaled = False
-    usage_totals = {"input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0}
-    stream_kwargs: Dict[str, Any] = {
+    astream_kwargs: Dict[str, Any] = {
         "input": {"messages": messages, "context": context, "question": question},
         "stream_mode": "messages",
+        "config": config,
     }
-    if config:
-        stream_kwargs["config"] = config
 
-    async for chunk, _meta in graph.astream(**stream_kwargs):
-        if not isinstance(chunk, AIMessageChunk):
-            continue
-        for key, value in _extract_usage(chunk).items():
-            usage_totals[key] += value
-
-        tool_chunks = getattr(chunk, "tool_call_chunks", None)
-        if tool_chunks and not tool_signaled:
-            tool_signaled = True
-            tool_name = ""
-            for tool_chunk in tool_chunks:
-                if isinstance(tool_chunk, dict) and tool_chunk.get("name"):
-                    tool_name = str(tool_chunk.get("name"))
-                    break
-                if getattr(tool_chunk, "name", None):
-                    tool_name = str(tool_chunk.name)
-                    break
-            labels = {
-                "run_analysis": "正在运行经营深度分析…",
-                "fetch_pospal_data": "正在拉取经营数据…",
-                "query_product_sales": "正在查询单品销售明细…",
-            }
-            yield {
-                "status": "tool",
-                "label": labels.get(tool_name, "正在查询经营数据…"),
-                "tool": tool_name,
-            }
-            continue
-
-        content = chunk.content
-        if content:
-            if tool_signaled:
-                tool_signaled = False
-            yield {"token": content}
-
-    if any(usage_totals.values()):
-        yield {"usage": _usage_summary(usage_totals)}
+    usage_by_call: Dict[str, Dict[str, Any]] = {}
+    try:
+        async for chunk, _meta in graph.astream(**astream_kwargs):
+            if not isinstance(chunk, AIMessageChunk):
+                continue
+            usage = _extract_chunk_usage(chunk)
+            if usage:
+                call_id = str(getattr(chunk, "id", "") or f"call-{len(usage_by_call) + 1}")
+                usage_by_call[call_id] = usage
+            # The model requested a tool call — surface a "querying" status once.
+            tool_chunks = getattr(chunk, "tool_call_chunks", None)
+            if tool_chunks and not tool_signaled:
+                tool_signaled = True
+                tool_name = ""
+                for tc in tool_chunks:
+                    if isinstance(tc, dict) and tc.get("name"):
+                        tool_name = tc.get("name")
+                        break
+                    elif hasattr(tc, "name") and tc.name:
+                        tool_name = tc.name
+                        break
+                if tool_name == "run_analysis":
+                    label = "正在运行经营深度分析…"
+                elif tool_name == "fetch_pospal_data":
+                    label = "正在拉取银豹经营数据…"
+                else:
+                    label = "正在查询经营数据…"
+                yield {"status": "tool", "label": label, "tool": tool_name}
+                continue
+            content = chunk.content
+            if content:
+                if tool_signaled:
+                    tool_signaled = False  # reset so a 2nd tool round (if any) re-signals
+                yield {"token": content}
+    except GraphRecursionError:
+        # Hitting the step cap is a normal outcome of a model that keeps asking
+        # for tools, not a server fault: report it as an answer the user can act
+        # on instead of letting the generic error path hide the cause.
+        logger.warning("LangGraph 达到步数上限 %d，已中断", MAX_GRAPH_STEPS)
+        summary = _build_usage_summary(list(usage_by_call.values()))
+        if summary:
+            yield {"usage": summary}
+        yield {"error": "这个问题需要太多分析步骤，已自动停止。请把它拆成更具体的小问题再问一次"}
+        return
+    except Exception:
+        summary = _build_usage_summary(list(usage_by_call.values()))
+        if summary:
+            yield {"usage": summary}
+        raise
+    summary = _build_usage_summary(list(usage_by_call.values()))
+    if summary:
+        yield {"usage": summary}

@@ -4,7 +4,7 @@
   "functions": {
     "api/index.py": {
       "maxDuration": 60,
-      "excludeFiles": "{tests/**,docs/**,pages/**,legacy_streamlit/**,database/**,.streamlit/**,**/__pycache__/**}"
+      "excludeFiles": "{tests/**,docs/**,database/**,**/__pycache__/**}"
     }
   },
   "rewrites": [

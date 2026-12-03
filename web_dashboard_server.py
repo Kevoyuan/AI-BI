@@ -1,4 +1,4 @@
-"""Primary HTTP server for the Boulangerie Ledger Web Dashboard.
+"""Primary HTTP server for the AI-BI Web Dashboard.
 
 Serves ``web_dashboard/`` and the live ``/api/dashboard`` endpoint from the
 same origin. PosPal credentials are loaded from the project-root ``.env``.
@@ -13,14 +13,15 @@ import argparse
 import asyncio
 import json
 import logging
+import math
 import mimetypes
 import os
 import re
-import time
-import traceback
+import threading
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from dotenv import load_dotenv
@@ -28,21 +29,92 @@ from dotenv import load_dotenv
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 
-from modules.dashboard_api import DashboardQuery, get_dashboard_payload
+from modules import ai_jobs
+from modules.dashboard_api import DashboardQuery
+from modules.dashboard_cache import (
+    BUILDING,
+    ERROR,
+    STALE,
+    get as get_cached_dashboard,
+    get_cached,
+    start_background_prewarm,
+    warmup_status,
+)
 
 logger = logging.getLogger("dashboard")
 
 
 STATIC_DIR = ROOT / "web_dashboard"
-CACHE_TTL_SECONDS = int(os.environ.get("POSPAL_DASHBOARD_CACHE_TTL", "900"))
-CACHE: dict[tuple, tuple[float, dict]] = {}
+
+
+def _env_number(name: str, default: float, minimum: float = 0.0) -> float:
+    """Read a numeric env var, falling back to ``default`` on bad input."""
+    try:
+        value = float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or value < minimum:
+        return default
+    return value
+
+
+# Upper bound for request bodies. The AI endpoints only carry a question, a
+# compact payload and a short history, so anything larger is a mistake or abuse.
+MAX_REQUEST_BODY_BYTES = int(_env_number("MAX_REQUEST_BODY_BYTES", 512 * 1024, 1024))
+# 0 disables the hard cutoff; set a positive value to bound streaming answers.
+AI_STREAM_TIMEOUT_SECONDS = _env_number("AI_STREAM_TIMEOUT_SECONDS", 0, 0)
+
+# The browser owns the transcript and posts the last few turns. The server
+# re-validates rather than trusting the client: a buggy or hostile caller can
+# post thousands of turns or a single megabyte message, and every one of those
+# characters would be billed as input tokens on every tool round.
+MAX_HISTORY_MESSAGES = 10
+MAX_HISTORY_CONTENT_CHARS = 6000
+
+
+def _normalize_history(raw: Any) -> list[dict]:
+    """Keep only well-formed ``user``/``assistant`` turns within the budget.
+
+    Anything else (wrong container type, unknown role, non-string content,
+    empty text) is dropped instead of being coerced, so a malformed client
+    cannot smuggle tool-shaped roles into the graph's message list.
+    """
+    if not isinstance(raw, list):
+        return []
+    turns: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        content = item.get("content")
+        if not isinstance(content, str):
+            continue
+        content = content.strip()
+        if not content:
+            continue
+        turns.append({"role": role, "content": content[:MAX_HISTORY_CONTENT_CHARS]})
+    return turns[-MAX_HISTORY_MESSAGES:]
 
 
 class DashboardHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/healthz":
+            self._send_json({"ok": True, "service": "retail-bi-api"})
+            return
+        if parsed.path == "/api/warmup":
+            self._send_json({"ok": True, "service": "retail-bi-api", **warmup_status()})
+            return
+        if parsed.path == "/api/ai/result":
+            self._handle_ai_result(parsed.query)
+            return
         if parsed.path == "/api/dashboard":
             self._handle_dashboard_api(parsed.query)
+            return
+        if parsed.path == "/api/ai/cost-config":
+            self._handle_ai_cost_config()
             return
         self._handle_static(parsed.path)
 
@@ -51,49 +123,63 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/ai/chat":
             self._handle_ai_chat()
             return
+        if parsed.path == "/api/ai/chat-json":
+            self._handle_ai_chat_json()
+            return
         self._send_json({"error": "not found"}, status=404)
 
-    def _handle_ai_chat(self) -> None:
-        length = int(self.headers.get("Content-Length", "0") or "0")
+    def _read_json_body(self) -> dict | None:
+        raw_length = self.headers.get("Content-Length", "0") or "0"
+        try:
+            length = int(raw_length)
+        except (TypeError, ValueError):
+            self._send_json({"error": "invalid Content-Length"}, status=400)
+            return None
+        if length < 0:
+            self._send_json({"error": "invalid Content-Length"}, status=400)
+            return None
+        if length > MAX_REQUEST_BODY_BYTES:
+            self._send_json(
+                {"error": f"request body exceeds {MAX_REQUEST_BODY_BYTES} bytes"},
+                status=413,
+            )
+            return None
         raw = self.rfile.read(length) if length else b"{}"
         try:
             body = json.loads(raw.decode("utf-8") or "{}")
-        except Exception:
-            body = {}
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self._send_json({"error": "request body must be valid JSON"}, status=400)
+            return None
+        if not isinstance(body, dict):
+            self._send_json({"error": "request body must be a JSON object"}, status=400)
+            return None
+        return body
 
-        question = (body.get("question") or "").strip()
+    def _prepare_ai_request(self, body: dict) -> tuple | None:
+        question = str(body.get("question") or "").strip()
         payload = body.get("payload") or {}
-        history = _normalize_ai_history(body.get("history"))
-        history_mode = body.get("history_mode")
-        thread_id = (
-            body.get("thread_id")
-            if history_mode != "client" and isinstance(body.get("thread_id"), str)
-            else None
-        )
+        history = _normalize_history(body.get("history"))
         if not question:
             self._send_json({"error": "question is required"}, status=400)
-            return
+            return None
 
         if not os.getenv("DEEPSEEK_API_KEY"):
             self._send_json(
                 {"error": "DEEPSEEK_API_KEY 未设置，AI 助手不可用"},
                 status=503,
             )
-            return
+            return None
 
         try:
             from modules.ai_assistant import build_context_from_payload, stream_answer
         except Exception as exc:
             logger.exception("AI 助手模块初始化失败: %s", exc)
             self._send_json(
-                {"error": f"AI 助手服务初始化失败: {exc}"},
+                {"error": "AI 助手服务初始化失败，请检查服务配置"},
                 status=500,
             )
-            return
+            return None
 
-        # Prefer the server's own payload cache (keyed by the displayed
-        # range) so the frontend doesn't have to ship the whole 250KB
-        # payload — saves request size and keeps context consistent.
         context = None
         try:
             query = _query_from_range(body.get("range") or "")
@@ -119,42 +205,79 @@ class DashboardHandler(BaseHTTPRequestHandler):
         if context is None:
             context = "（暂无看板数据，请先加载经营数据）"
 
+        thread_id = None if history else body.get("thread_id")
+        return question, context, history, thread_id, stream_answer
+
+    def _handle_ai_cost_config(self) -> None:
+        try:
+            from modules.ai_assistant import get_ai_cost_config
+
+            self._send_json(get_ai_cost_config())
+        except Exception as exc:
+            logger.exception("读取 AI 费用配置失败: %s", exc)
+            self._send_json({"error": "AI 费用配置暂不可用"}, status=500)
+
+    def _handle_ai_chat(self) -> None:
+        body = self._read_json_body()
+        if body is None:
+            return
+        prepared = self._prepare_ai_request(body)
+        if prepared is None:
+            return
+        question, context, history, thread_id, stream_answer = prepared
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-        self.send_header("Cache-Control", "no-cache, no-store")
+        self.send_header("Cache-Control", "no-cache")
         self.send_header("X-Accel-Buffering", "no")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.end_headers()
+        self.close_connection = True
 
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
 
             async def _run() -> None:
-                try:
+                connected = True
+
+                def _send(data: str) -> bool:
+                    try:
+                        self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
+                        self.wfile.flush()
+                        return True
+                    except (BrokenPipeError, ConnectionResetError):
+                        return False
+
+                async def _consume() -> None:
+                    nonlocal connected
                     async for item in stream_answer(
                         question, context, history, thread_id=thread_id
                     ):
-                        # item is already a dict: {"token": ...} or {"status": ...}
                         data = json.dumps(item, ensure_ascii=False)
-                        self.wfile.write(f"data: {data}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-                except BrokenPipeError:
-                    logger.info("AI 客户端提前断开连接")
-                    return
-                except Exception as exc:  # surface stream errors to the client
-                    logger.error("AI 流式回答失败: %s", exc)
-                    err = json.dumps({"error": str(exc)}, ensure_ascii=False)
-                    try:
-                        self.wfile.write(f"data: {err}\n\n".encode("utf-8"))
-                        self.wfile.flush()
-                    except BrokenPipeError:
-                        return
+                        if not _send(data):
+                            connected = False
+                            return
+
                 try:
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
-                except BrokenPipeError:
-                    logger.info("AI 客户端在结束前断开连接")
+                    if AI_STREAM_TIMEOUT_SECONDS > 0:
+                        await asyncio.wait_for(_consume(), timeout=AI_STREAM_TIMEOUT_SECONDS)
+                    else:
+                        await _consume()
+                except asyncio.TimeoutError:
+                    logger.warning("AI 流式回答超过 %.0f 秒，已终止", AI_STREAM_TIMEOUT_SECONDS)
+                    err = json.dumps(
+                        {"error": f"AI 查询超过 {AI_STREAM_TIMEOUT_SECONDS:.0f} 秒，已自动停止，请重试"},
+                        ensure_ascii=False,
+                    )
+                    connected = _send(err)
+                except Exception:
+                    logger.exception("AI 流式回答失败")
+                    err = json.dumps(
+                        {"error": "AI 服务暂时不可用，请稍后重试"}, ensure_ascii=False
+                    )
+                    connected = _send(err)
+                if connected:
+                    _send("[DONE]")
 
             loop.run_until_complete(_run())
         finally:
@@ -163,11 +286,113 @@ class DashboardHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def _handle_ai_chat_json(self) -> None:
+        """Submit an AI answer job for native mini-program clients.
+
+        The browser keeps using SSE. WeChat's private protocol cannot consume a
+        stream and aborts at ~15s (``102002``), while a full answer often takes
+        longer — so the stream is collected in a background thread and the
+        client polls ``/api/ai/result``.
+
+        Responds 202 ``{"jobId": ..., "status": "pending"}``. Posting back the
+        ``jobId`` (instead of a question) returns the job snapshot directly.
+        """
+        body = self._read_json_body()
+        if body is None:
+            return
+        job_id = str(body.get("jobId") or "").strip()
+        if job_id:
+            snapshot = ai_jobs.snapshot(job_id)
+            if snapshot is None:
+                self._send_json({"error": "AI 任务不存在或已过期"}, status=404)
+            else:
+                self._send_json(snapshot)
+            return
+
+        prepared = self._prepare_ai_request(body)
+        if prepared is None:
+            return
+        question, context, history, thread_id, stream_answer = prepared
+
+        job_id = ai_jobs.create_job()
+
+        async def _collect() -> dict:
+            tokens: list[str] = []
+            usage = None
+            async for item in stream_answer(
+                question, context, history, thread_id=thread_id
+            ):
+                if item.get("error"):
+                    # Return the message instead of raising: the generic handler
+                    # below would replace an actionable hint ("拆成更具体的问题")
+                    # with a useless "服务暂时不可用".
+                    return {
+                        "answer": "",
+                        "usage": item.get("usage"),
+                        "error": str(item["error"]),
+                    }
+                if item.get("token"):
+                    tokens.append(str(item["token"]))
+                if item.get("usage"):
+                    usage = item["usage"]
+            return {"answer": "".join(tokens), "usage": usage, "error": None}
+
+        def _run() -> None:
+            loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                if AI_STREAM_TIMEOUT_SECONDS > 0:
+                    result = loop.run_until_complete(
+                        asyncio.wait_for(_collect(), timeout=AI_STREAM_TIMEOUT_SECONDS)
+                    )
+                else:
+                    result = loop.run_until_complete(_collect())
+                if result.get("error"):
+                    ai_jobs.finish_job(job_id, error=result["error"])
+                else:
+                    ai_jobs.finish_job(
+                        job_id, answer=result["answer"], usage=result["usage"]
+                    )
+            except asyncio.TimeoutError:
+                ai_jobs.finish_job(
+                    job_id,
+                    error=f"AI 查询超过 {AI_STREAM_TIMEOUT_SECONDS:.0f} 秒，请重试",
+                )
+            except Exception:
+                logger.exception("AI JSON 回答失败")
+                ai_jobs.finish_job(
+                    job_id, error="AI 服务暂时不可用，请稍后重试"
+                )
+            finally:
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+
+        threading.Thread(target=_run, name=f"ai-job-{job_id}", daemon=True).start()
+        self._send_json({"jobId": job_id, "status": ai_jobs.PENDING}, status=202)
+
+    def _handle_ai_result(self, query_string: str) -> None:
+        snapshot = ai_jobs.snapshot(parse_qs(query_string).get("jobId", [""])[0])
+        if snapshot is None:
+            self._send_json({"error": "AI 任务不存在或已过期"}, status=404)
+            return
+        self._send_json(snapshot)
+
     def _handle_dashboard_api(self, query_string: str) -> None:
         query = parse_qs(query_string)
         current = DashboardQuery.current()
         preset = query.get("preset", [""])[0]
-        if preset in ("today", "yesterday", "week", "month"):
+        if preset in (
+            "today",
+            "yesterday",
+            "before_yesterday",
+            "day_before_yesterday",
+            "week",
+            "last_week",
+            "month",
+            "last_month",
+        ):
             q = DashboardQuery.from_preset(preset)
         else:
             year = _int_param(query, "year", current.year)
@@ -203,24 +428,69 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 date_to=date_to,
             )
         refresh = query.get("refresh", ["0"])[0] == "1"
+        # The mini program only renders a handful of sections; ``compact=1``
+        # drops the raw row dump so the response stays small enough to clear
+        # the WeChat gateway quickly.
+        compact = query.get("compact", ["0"])[0] == "1"
 
         try:
-            payload = _get_cached_payload(q, refresh)
-        except Exception as exc:
-            logger.error("dashboard payload failed: %s", exc)
-            traceback.print_exc()
-            self._send_json({"error": str(exc), "type": type(exc).__name__}, status=500)
+            state, payload = get_cached_dashboard(q, refresh=refresh)
+        except Exception:
+            logger.exception("dashboard payload failed: %s", q.label())
+            self._send_json(
+                {"error": "经营数据暂时不可用，请稍后重试", "type": "internal_error"},
+                status=500,
+            )
             return
+
+        if state == BUILDING:
+            self._send_json(
+                {
+                    "status": BUILDING,
+                    "cacheState": BUILDING,
+                    "message": "经营数据正在准备中，请稍后重试",
+                    "range": q.label(),
+                },
+                status=202,
+            )
+            return
+
+        if state == ERROR or payload is None:
+            self._send_json(
+                {
+                    "error": "经营数据暂时不可用，请稍后重试",
+                    "cacheState": ERROR,
+                    "range": q.label(),
+                },
+                status=503,
+            )
+            return
+
+        payload["cacheState"] = state
+        if compact:
+            payload.pop("raw", None)
+        if state == STALE:
+            # Tell the client it can poll again to pick up the refresh.
+            payload["retryAfter"] = 3
         self._send_json(payload)
 
     def _handle_static(self, path: str) -> None:
         rel_path = path.lstrip("/") or "index.html"
         if rel_path == "dashboard":
             rel_path = "index.html"
-        target = (STATIC_DIR / rel_path).resolve()
 
-        if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.exists():
-            target = STATIC_DIR / "index.html"
+        static_root = STATIC_DIR.resolve()
+        try:
+            target = (static_root / rel_path).resolve()
+            # Component-wise containment check: a plain string prefix test
+            # would accept ``../web_dashboard_server.py`` when the static root
+            # happens to share a prefix with the resolved path.
+            target.relative_to(static_root)
+        except (ValueError, OSError):
+            target = static_root / "index.html"
+
+        if not target.exists():
+            target = static_root / "index.html"
 
         content_type = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
         content = target.read_bytes()
@@ -257,24 +527,6 @@ def _first_param(query: dict[str, list[str]], *keys: str) -> str | None:
     return None
 
 
-def _normalize_ai_history(value: object) -> list[dict[str, str]]:
-    """Bound and validate browser-owned chat history before it reaches the LLM."""
-    if not isinstance(value, list):
-        return []
-    normalized: list[dict[str, str]] = []
-    for item in value[-10:]:
-        if not isinstance(item, dict):
-            continue
-        role = item.get("role")
-        content = item.get("content")
-        if role not in ("user", "assistant") or not isinstance(content, str):
-            continue
-        content = content.strip()
-        if content:
-            normalized.append({"role": role, "content": content[:6000]})
-    return normalized
-
-
 def _query_from_range(range_str: str) -> DashboardQuery | None:
     """Parse a dashboard ``meta.range`` label back into a DashboardQuery.
 
@@ -284,7 +536,16 @@ def _query_from_range(range_str: str) -> DashboardQuery | None:
     if not range_str:
         return None
     label = str(range_str).strip()
-    if label in ("today", "yesterday", "week", "month"):
+    if label in (
+        "today",
+        "yesterday",
+        "before_yesterday",
+        "day_before_yesterday",
+        "week",
+        "last_week",
+        "month",
+        "last_month",
+    ):
         return DashboardQuery.from_preset(label)
     m = re.fullmatch(r"(\d{4})-(\d{2})", label)
     if m:
@@ -302,16 +563,16 @@ def _query_from_range(range_str: str) -> DashboardQuery | None:
 
 
 def _get_cached_payload(query: DashboardQuery, refresh: bool = False) -> dict:
-    key = (query.year, query.month, query.date_from, query.date_to)
-    now = time.time()
-    if not refresh and key in CACHE:
-        created_at, payload = CACHE[key]
-        if now - created_at < CACHE_TTL_SECONDS:
-            return payload
+    """Return a warm dashboard payload for secondary consumers (AI context).
 
-    payload = get_dashboard_payload(query, force_refresh=refresh)
-    CACHE[key] = (now, payload)
-    return payload
+    Never blocks on the PosPal pipeline — that blows the ~15s WeChat gateway
+    ceiling. Raises when nothing is cached yet so callers can fall back to an
+    empty context while the background prewarm finishes.
+    """
+    cached = get_cached(query)
+    if cached is not None:
+        return cached
+    raise RuntimeError("看板数据尚未就绪")
 
 
 def main() -> None:
@@ -320,10 +581,16 @@ def main() -> None:
         format="%(asctime)s - %(levelname)s - %(message)s",
     )
     parser = argparse.ArgumentParser()
-    parser.add_argument("--host", default="0.0.0.0")
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8600)
+    parser.add_argument(
+        "--no-prewarm", action="store_true", help="禁用启动时的后台数据预热"
+    )
     args = parser.parse_args()
 
+    if not args.no_prewarm:
+        start_background_prewarm()
+    ai_jobs.purge_store()
     server = ThreadingHTTPServer((args.host, args.port), DashboardHandler)
     logger.info("Dashboard running at http://localhost:%d", args.port)
     server.serve_forever()

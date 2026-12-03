@@ -4,7 +4,12 @@ These run inside the project venv that has langgraph + langchain-openai.
 On a Python without those deps the whole module is skipped.
 """
 import asyncio
+import json
 import sys
+import threading
+import time
+from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -106,22 +111,79 @@ def test_stream_answer_yields_tokens(monkeypatch):
     assert "".join(i.get("token", "") for i in items) == "逐字回答"
 
 
-def test_usage_summary_calculates_cache_savings(monkeypatch):
-    monkeypatch.setenv("DEEPSEEK_MODEL", "test-model")
-    monkeypatch.setenv("DEEPSEEK_INPUT_USD_PER_MILLION", "1")
-    monkeypatch.setenv("DEEPSEEK_CACHED_INPUT_USD_PER_MILLION", "0.1")
-    monkeypatch.setenv("DEEPSEEK_OUTPUT_USD_PER_MILLION", "2")
-    monkeypatch.setenv("DEEPSEEK_PRICE_VERSION", "test-prices")
+def test_deepseek_flash_cost_uses_beijing_off_peak_rates():
+    usage = {
+        "model": "deepseek-v4-flash",
+        "inputTokens": 1_000,
+        "cacheHitTokens": 400,
+        "cacheMissTokens": 600,
+        "outputTokens": 200,
+    }
+    # 00:00 UTC = 08:00 Beijing, which is off-peak.
+    result = ai._build_usage_summary([usage], datetime(2026, 8, 28, tzinfo=timezone.utc))
+    expected = (400 * 0.05 + 600 * 1.5 + 200 * 4.5) / 1_000_000
+    assert result["pricingPeriod"] == "off_peak"
+    assert result["estimatedCostCny"] == pytest.approx(expected)
+    assert result["modelVersion"] == "DeepSeek-V4-Flash-0731"
 
-    result = ai._usage_summary(
-        {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 500}
+
+def test_deepseek_flash_cost_uses_beijing_peak_rates():
+    usage = {
+        "model": "deepseek-v4-flash",
+        "inputTokens": 1_000,
+        "cacheHitTokens": 400,
+        "cacheMissTokens": 600,
+        "outputTokens": 200,
+    }
+    # 02:00 UTC = 10:00 Beijing, which is peak.
+    result = ai._build_usage_summary([usage], datetime(2026, 8, 28, 2, tzinfo=timezone.utc))
+    expected = (400 * 0.10 + 600 * 3.0 + 200 * 9.0) / 1_000_000
+    assert result["pricingPeriod"] == "peak"
+    assert result["estimatedCostCny"] == pytest.approx(expected)
+
+
+def test_extract_chunk_usage_includes_cache_hits(monkeypatch):
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-v4-flash")
+    chunk = SimpleNamespace(
+        usage_metadata={
+            "input_tokens": 87,
+            "output_tokens": 26,
+            "total_tokens": 113,
+            "input_token_details": {"cache_read": 32},
+        },
+        response_metadata={"model_name": "deepseek-v4-flash"},
     )
-    assert result["model"] == "test-model"
-    assert result["totalTokens"] == 1500
-    assert result["cacheHit"] is True
-    assert result["costUsd"] == 0.00164
-    assert result["cacheSavingsUsd"] == 0.00036
-    assert result["priceVersion"] == "test-prices"
+    result = ai._extract_chunk_usage(chunk)
+    assert result == {
+        "inputTokens": 87,
+        "cacheHitTokens": 32,
+        "cacheMissTokens": 55,
+        "outputTokens": 26,
+        "totalTokens": 113,
+        "model": "deepseek-v4-flash",
+    }
+
+
+def test_stream_answer_does_not_duplicate_explicit_history_with_checkpointer(monkeypatch):
+    """Browser-supplied history must select the stateless graph path."""
+    _patch_llm(monkeypatch, "历史回答")
+    ai._GRAPH = None
+    ai._STATEFUL_GRAPH = None
+
+    async def run():
+        items = []
+        async for item in ai.stream_answer(
+            "第二问",
+            "ctx",
+            [{"role": "user", "content": "第一问"}, {"role": "assistant", "content": "第一答"}],
+            thread_id="browser-session",
+        ):
+            items.append(item)
+        return items
+
+    items = asyncio.run(run())
+    assert "".join(item.get("token", "") for item in items) == "历史回答"
+    assert ai._STATEFUL_GRAPH is None
 
 
 def test_trim_payload_scopes():
@@ -157,9 +219,10 @@ def test_fetch_pospal_data_parses_date_spec(monkeypatch):
 
     captured = {}
 
-    def fake_get(query, *, force_refresh=False):
+    def fake_get(query, *, force_refresh=False, allow_stale=False):
         captured["query"] = query
         captured["refresh"] = force_refresh
+        captured["allow_stale"] = allow_stale
         return {"meta": {"range": query.label()}, "kpis": {"revenue": 9}, "daily": []}
 
     monkeypatch.setattr(da, "get_dashboard_payload", fake_get)
@@ -168,6 +231,7 @@ def test_fetch_pospal_data_parses_date_spec(monkeypatch):
     result = ai.fetch_pospal_data.invoke({"date_spec": {"preset": "week"}})
     assert captured["query"].date_from and captured["query"].date_to
     assert captured["refresh"] is False
+    assert captured["allow_stale"] is True
     assert isinstance(result["digest"], str)  # token-minimal text by default
 
     # chart scope returns capped arrays for drawing
@@ -181,6 +245,7 @@ def test_fetch_pospal_data_parses_date_spec(monkeypatch):
     )
     assert (captured["query"].year, captured["query"].month) == (2026, 3)
     assert captured["refresh"] is True
+    assert captured["allow_stale"] is False
 
     # date range must also carry year/month (DashboardQuery requires them)
     ai.fetch_pospal_data.invoke(
@@ -197,7 +262,12 @@ def test_fetch_tool_archive_flag(monkeypatch):
     import modules.pospal_live_data as pl
 
     monkeypatch.setattr(
-        da, "get_dashboard_payload", lambda q, *, force_refresh=False: {"meta": {}, "kpis": {}}
+        da,
+        "get_dashboard_payload",
+        lambda q, *, force_refresh=False, allow_stale=False: {
+            "meta": {},
+            "kpis": {},
+        },
     )
     archived = []
     monkeypatch.setattr(pl, "archive_month", lambda y, m: archived.append((y, m)) or True)
@@ -241,3 +311,426 @@ def test_run_analysis_dispatch(monkeypatch):
 
     with pytest.raises(ValueError):
         ai.run_analysis.invoke({"analysis": "bogus", "date_spec": {}})
+
+
+def test_resolve_window_formats():
+    """验证 resolve_window 对字符串、字典及 DashboardQuery 的解析能力。"""
+    from datetime import date
+    import modules.analysis_tools as at
+    from modules.dashboard_api import DashboardQuery
+
+    # 1. 字符串预设
+    s, e = at.resolve_window("today")
+    assert s == e == date.today()
+
+    # 2. 字符串具体日期
+    s, e = at.resolve_window("2026-08-22")
+    assert s == e == date(2026, 8, 22)
+
+    # 3. 字符串区间
+    s, e = at.resolve_window("2026-08-01 ~ 2026-08-22")
+    assert s == date(2026, 8, 1) and e == date(2026, 8, 22)
+
+    # 4. DashboardQuery 对象
+    dq = DashboardQuery(year=2026, month=8, date_from="2026-08-22", date_to="2026-08-22")
+    s, e = at.resolve_window(dq)
+    assert s == e == date(2026, 8, 22)
+
+
+def test_weather_impact_attribution(monkeypatch):
+    """验证 run_weather_impact 能够提取目标日实况并给出量化归因。"""
+    import modules.analysis_tools as at
+    import pandas as pd
+
+    # Mock 销售数据与天气数据
+    mock_sales = pd.DataFrame([
+        {"日期": "2026-08-01", "实收金额": 9000},
+        {"日期": "2026-08-08", "实收金额": 6500},
+        {"日期": "2026-08-15", "实收金额": 7200},
+        {"日期": "2026-08-22", "实收金额": 5400},
+    ])
+    mock_weather = pd.DataFrame([
+        {"日期": "2026-08-01", "天气": "晴", "最高温": 34, "最低温": 27, "降水量mm": 0},
+        {"日期": "2026-08-08", "天气": "多云", "最高温": 32, "最低温": 26, "降水量mm": 0},
+        {"日期": "2026-08-15", "天气": "晴", "最高温": 33, "最低温": 27, "降水量mm": 0},
+        {"日期": "2026-08-22", "天气": "暴雨", "最高温": 28, "最低温": 24, "降水量mm": 45},
+    ])
+
+    monkeypatch.setattr(at, "_fetch_sales_window", lambda s, e: mock_sales)
+    monkeypatch.setattr(at, "_fetch_weather_window", lambda s, e: mock_weather)
+
+    res = at.run_weather_impact("2026-08-22")
+    assert res["analysis"] == "weather"
+    assert "目标日天气实况" in res and len(res["目标日天气实况"]) > 0
+    assert res["目标日天气实况"][-1]["天气"] == "暴雨"
+    assert "天气归因诊断" in res
+    assert "暴雨" in res["天气归因诊断"]
+
+
+def test_forecast_tomorrow_anchor_date(monkeypatch):
+    """验证 run_forecast 可以根据基准日期准确预测次日。"""
+    import modules.analysis_tools as at
+    import pandas as pd
+
+    # 构造历史 4 个周日 (2026-08-02, 08-09, 08-16, 08-23)
+    mock_sales = pd.DataFrame([
+        {"日期": "2026-08-02", "实收金额": 14000}, # 周日
+        {"日期": "2026-08-09", "实收金额": 11000}, # 周日
+        {"日期": "2026-08-16", "实收金额": 12000}, # 周日
+        {"日期": "2026-08-22", "实收金额": 5400},  # 周六（基准日）
+    ])
+    monkeypatch.setattr(at, "_fetch_sales_window", lambda s, e: mock_sales)
+
+    res = at.run_forecast("2026-08-22", horizon="tomorrow")
+    assert res["analysis"] == "forecast"
+    assert res["基准日期"] == "2026-08-22"
+    pred = res["result"]
+    assert pred["预测目标日期"] == "2026-08-23"
+    assert pred["目标星期"] == "周日"
+    assert pred["预测明天销售额"] > 10000
+
+
+def test_default_model_is_deepseek_flash(monkeypatch):
+    """验证未配置环境变量时默认模型为 deepseek-flash。"""
+    monkeypatch.delenv("DEEPSEEK_MODEL", raising=False)
+    assert ai._configured_model() == "deepseek-flash"
+    cfg = ai.get_ai_cost_config()
+    assert cfg["model"] == "deepseek-flash"
+    assert cfg["modelVersion"] == "DeepSeek-Flash"
+    assert cfg["pricesCnyPerMillion"] is not None
+
+
+def test_deepseek_flash_pricing_calculation():
+    """验证 deepseek-flash 官方定价高峰与闲时计算精度。"""
+    usage = {
+        "model": "deepseek-flash",
+        "inputTokens": 2_000,
+        "cacheHitTokens": 1_000,
+        "cacheMissTokens": 1_000,
+        "outputTokens": 500,
+    }
+    # 00:00 UTC = 08:00 Beijing (off_peak)
+    off_peak_res = ai._build_usage_summary([usage], datetime(2026, 8, 28, 0, tzinfo=timezone.utc))
+    assert off_peak_res["pricingPeriod"] == "off_peak"
+    assert off_peak_res["modelVersion"] == "DeepSeek-Flash"
+    # off_peak: hit 0.05, miss 1.5, out 4.5
+    expected_off_peak = (1000 * 0.05 + 1000 * 1.5 + 500 * 4.5) / 1_000_000
+    assert off_peak_res["estimatedCostCny"] == pytest.approx(expected_off_peak)
+
+    # 02:00 UTC = 10:00 Beijing (peak)
+    peak_res = ai._build_usage_summary([usage], datetime(2026, 8, 28, 2, tzinfo=timezone.utc))
+    assert peak_res["pricingPeriod"] == "peak"
+    # peak: hit 0.10, miss 3.0, out 9.0
+    expected_peak = (1000 * 0.10 + 1000 * 3.0 + 500 * 9.0) / 1_000_000
+    assert peak_res["estimatedCostCny"] == pytest.approx(expected_peak)
+
+
+def test_llm_client_caching_and_reuse(monkeypatch):
+    """验证 _get_bound_llm 对 LLM 客户端的单例缓存复用。"""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setenv("DEEPSEEK_MODEL", "deepseek-flash")
+    ai.clear_llm_cache()
+
+    bound1 = ai._get_bound_llm()
+    bound2 = ai._get_bound_llm()
+    assert bound1 is bound2
+
+    # 重置缓存后重新创建
+    ai.clear_llm_cache()
+    bound3 = ai._get_bound_llm()
+    assert bound3 is not bound1
+
+
+def test_context_cache_and_invalidation():
+    """验证相同 range 与 generatedAt 的 context 快速缓存与清理。"""
+    ai.clear_context_cache()
+    payload = {
+        "meta": {"range": "2026-08", "generatedAt": "2026-08-28T12:00:00", "source": "测试数据"},
+        "kpis": {"revenue": 88888},
+    }
+    ctx1 = ai.build_context_from_payload(payload)
+    ctx2 = ai.build_context_from_payload(payload)
+    assert ctx1 == ctx2
+    assert (payload["meta"]["range"], payload["meta"]["generatedAt"]) in ai._CONTEXT_CACHE
+    ai.clear_context_cache()
+    assert len(ai._CONTEXT_CACHE) == 0
+
+
+def test_analysis_tools_window_micro_cache(monkeypatch):
+    """验证 analysis_tools 数据窗口微缓存复用。"""
+    import modules.analysis_tools as at
+    from datetime import date
+    import pandas as pd
+
+    at.clear_analysis_cache()
+    call_count = 0
+
+    def mock_fetch(y, m):
+        nonlocal call_count
+        call_count += 1
+        from types import SimpleNamespace
+        return SimpleNamespace(
+            sales=pd.DataFrame([{"销售时间": "2026-08-01 10:00:00", "实收金额": 500}]),
+            loss=pd.DataFrame(),
+            cards=pd.DataFrame(),
+            cards_detail=pd.DataFrame(),
+            sales_detail=pd.DataFrame(),
+            payments=pd.DataFrame(),
+        )
+
+    import modules.pospal_live_data as pld
+    monkeypatch.setattr(pld, "fetch_live_pospal_data", mock_fetch)
+
+    # 第一次查询应调用 mock_fetch
+    d_start, d_end = date(2026, 8, 1), date(2026, 8, 2)
+    df1 = at._fetch_sales_window(d_start, d_end)
+    assert call_count == 1
+    assert not df1.empty
+
+    # 第二次查询命中缓存，不增加 call_count
+    df2 = at._fetch_sales_window(d_start, d_end)
+    assert call_count == 1
+    assert len(df1) == len(df2)
+
+    at.clear_analysis_cache()
+
+
+# --------------------------------------------------------------------------- #
+# Bounded tool execution + graph step cap
+# --------------------------------------------------------------------------- #
+def _tool_call_llm(monkeypatch, *, rounds: int, final_text: str = "分析完成"):
+    """FakeLLM that asks for one tool then answers (or loops ``rounds`` times)."""
+    from langchain_core.callbacks import CallbackManagerForLLMRun
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage, AIMessageChunk
+    from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+
+    state = {"calls": 0}
+
+    class ToolCallLLM(BaseChatModel):
+        @property
+        def _llm_type(self):
+            return "tool-call-fake"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _next_message(self):
+            state["calls"] += 1
+            if state["calls"] <= rounds:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "name": "run_analysis",
+                            "args": {"analysis": "weather", "date_spec": {"preset": "month"}},
+                            "id": f"call_{state['calls']}",
+                        }
+                    ],
+                )
+            return AIMessage(content=final_text)
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            return ChatResult(generations=[ChatGeneration(message=self._next_message())])
+
+        def _stream(self, messages, stop=None, run_manager=None, **kwargs):
+            # stream_mode="messages" drives this path, so tool calls have to be
+            # emitted as chunks too — otherwise the loop test never loops.
+            message = self._next_message()
+            if message.tool_calls:
+                yield ChatGenerationChunk(
+                    message=AIMessageChunk(
+                        content="",
+                        tool_call_chunks=[
+                            {
+                                "name": call["name"],
+                                "args": json.dumps(call["args"]),
+                                "id": call["id"],
+                                "index": index,
+                            }
+                            for index, call in enumerate(message.tool_calls)
+                        ],
+                    )
+                )
+            else:
+                yield ChatGenerationChunk(
+                    message=AIMessageChunk(content=message.content), text=message.content
+                )
+
+    monkeypatch.setattr(ai, "ChatOpenAI", ToolCallLLM)
+    return state
+
+
+def _stub_weather(monkeypatch, calls=None):
+    import modules.analysis_tools as at
+
+    def fake(date_spec):
+        if calls is not None:
+            calls.append(date_spec)
+        return {"analysis": "weather", "ok": True}
+
+    monkeypatch.setattr(at, "run_weather_impact", fake)
+
+
+def test_graph_runs_one_real_tool_round(monkeypatch):
+    """answer -> tools -> answer must actually execute a bounded tool."""
+    ai._GRAPH = None
+    ai._STATEFUL_GRAPH = None
+    _tool_call_llm(monkeypatch, rounds=1)
+    seen = []
+    _stub_weather(monkeypatch, seen)
+
+    from langchain_core.messages import HumanMessage
+
+    async def run():
+        return await ai.get_graph().ainvoke(
+            {
+                "messages": [HumanMessage(content="天气影响大吗")],
+                "context": "ctx",
+                "question": "天气影响大吗",
+            }
+        )
+
+    result = asyncio.run(run())
+    assert seen, "ToolNode did not execute run_analysis"
+    assert result["messages"][-1].content == "分析完成"
+    # The tool result is in the transcript, so the answer was really grounded.
+    tool_messages = [m for m in result["messages"] if m.__class__.__name__ == "ToolMessage"]
+    assert tool_messages and "weather" in tool_messages[0].content
+    ai._GRAPH = None
+    ai._STATEFUL_GRAPH = None
+
+
+def test_bounded_tool_returns_timeout_as_data_and_keeps_schema(monkeypatch):
+    from langchain_core.tools import tool as lc_tool
+
+    @lc_tool
+    def slow_probe(product_name: str, limit: int = 3) -> dict:
+        """慢工具。"""
+        time.sleep(0.5)
+        return {"ok": True}
+
+    monkeypatch.setattr(ai, "TOOL_TIMEOUT_SECONDS", 0.05)
+    bounded = ai._bounded(slow_probe)
+
+    # Schema and name survive the wrapper, so bind_tools emits the same JSON.
+    assert bounded.name == slow_probe.name
+    assert (
+        bounded.tool_call_schema.model_json_schema()
+        == slow_probe.tool_call_schema.model_json_schema()
+    )
+
+    # A deadline is reported to the model, not raised: raising inside ToolNode
+    # aborts the answer instead of letting the model explain the failure.
+    result = asyncio.run(bounded.ainvoke({"product_name": "生吐司"}))
+    assert result["ok"] is False
+    assert "超过" in result["error"]
+    # The sync path is intentionally unbounded so direct callers/tests are simple.
+    assert bounded.invoke({"product_name": "生吐司"}) == {"ok": True}
+
+
+def test_bounded_tool_turns_exceptions_into_data(monkeypatch):
+    from langchain_core.tools import tool as lc_tool
+
+    @lc_tool
+    def broken_probe(product_name: str) -> dict:
+        """会抛异常的工具。"""
+        raise ValueError("坏参数")
+
+    bounded = ai._bounded(broken_probe)
+    result = asyncio.run(bounded.ainvoke({"product_name": "生吐司"}))
+    assert result["ok"] is False
+    assert "坏参数" in result["error"]
+
+
+def test_tool_slots_reject_instead_of_queueing(monkeypatch):
+    monkeypatch.setattr(ai, "_TOOL_SLOTS", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(ai, "_TOOL_QUEUE_WAIT_SECONDS", 0.01)
+    held = ai._TOOL_SLOTS.acquire()  # occupy the only slot
+    try:
+        assert held
+        with pytest.raises(ai.ToolBusyError):
+            ai._execute_guarded(lambda **_: {"ok": True}, {})
+    finally:
+        ai._TOOL_SLOTS.release()
+
+
+def test_graph_stops_at_step_cap_with_actionable_error(monkeypatch):
+    """A model that keeps calling tools must stop, and say why."""
+    ai._GRAPH = None
+    ai._STATEFUL_GRAPH = None
+    _tool_call_llm(monkeypatch, rounds=99)
+    _stub_weather(monkeypatch)
+    monkeypatch.setattr(ai, "MAX_GRAPH_STEPS", 4)
+
+    async def run():
+        return [item async for item in ai.stream_answer("一直查", "ctx", [])]
+
+    items = asyncio.run(run())
+    errors = [item["error"] for item in items if item.get("error")]
+    assert errors, items
+    assert "拆成更具体" in errors[0]
+    ai._GRAPH = None
+    ai._STATEFUL_GRAPH = None
+
+
+def test_max_output_tokens_is_configurable(monkeypatch):
+    monkeypatch.delenv("AI_MAX_OUTPUT_TOKENS", raising=False)
+    assert ai._max_output_tokens() == 4096
+
+    monkeypatch.setenv("AI_MAX_OUTPUT_TOKENS", "6000")
+    assert ai._max_output_tokens() == 6000
+
+    monkeypatch.setenv("AI_MAX_OUTPUT_TOKENS", "not-a-number")
+    assert ai._max_output_tokens() == 4096
+
+    monkeypatch.setenv("AI_MAX_OUTPUT_TOKENS", "10")
+    assert ai._max_output_tokens() == 256  # floor, never a 10-token answer
+
+
+def test_llm_client_picks_up_new_output_cap(monkeypatch):
+    """The cache key must include max_tokens, or an env change is ignored."""
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setenv("AI_MAX_OUTPUT_TOKENS", "2048")
+    ai.clear_llm_cache()
+    assert ai._build_llm().max_tokens == 2048
+
+    monkeypatch.setenv("AI_MAX_OUTPUT_TOKENS", "5000")
+    assert ai._build_llm().max_tokens == 5000
+    ai.clear_llm_cache()
+
+
+def test_tool_timeout_becomes_a_tool_message(monkeypatch):
+    """A slow tool must not abort the answer: the model gets an error it can explain."""
+    ai._GRAPH = None
+    ai._STATEFUL_GRAPH = None
+    _tool_call_llm(monkeypatch, rounds=1)
+    monkeypatch.setattr(ai, "TOOL_TIMEOUT_SECONDS", 0.05)
+
+    import modules.analysis_tools as at
+
+    def slow_weather(date_spec):
+        time.sleep(0.4)
+        return {"analysis": "weather"}
+
+    monkeypatch.setattr(at, "run_weather_impact", slow_weather)
+
+    from langchain_core.messages import HumanMessage
+
+    async def run():
+        return await ai.get_graph().ainvoke(
+            {
+                "messages": [HumanMessage(content="天气影响大吗")],
+                "context": "ctx",
+                "question": "天气影响大吗",
+            }
+        )
+
+    result = asyncio.run(run())
+    tool_messages = [m for m in result["messages"] if m.__class__.__name__ == "ToolMessage"]
+    assert tool_messages, "the tool failure disappeared instead of reaching the model"
+    assert "超过" in tool_messages[0].content or "ToolTimeout" in tool_messages[0].content
+    # The graph still produced a final answer instead of raising.
+    assert result["messages"][-1].content == "分析完成"
+    ai._GRAPH = None
+    ai._STATEFUL_GRAPH = None

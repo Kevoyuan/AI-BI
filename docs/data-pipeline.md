@@ -1,91 +1,133 @@
 # Data Pipeline
 
-AI-BI has two ways to obtain local data:
+The dashboard reads live or cached POS exports. It does not load sales data from
+the monthly SQLite demo databases. SQLite is limited to local financial
+parameters and standalone demo generation.
 
-1. `data/mock/generate_mock_data.py` creates seeded portfolio/demo data.
-2. `data_pipeline.py` models a browser-assisted export and ETL workflow for a POS-like portal.
-
-The checked-in application can be demonstrated entirely with synthetic data. The browser workflow uses a placeholder base URL and requires environment-specific selectors, credentials, Chrome, and source files.
-
-## Synthetic-data path
+## Runtime dashboard path
 
 ```text
-Fixed random seed
-    │
-    ├─ simulate daily orders, products, payments, and waste
-    ├─ apply weekday and weather demand patterns
-    └─ generate membership and financial helper data
-    │
-    ▼
-database/sales_data_YYYYMM.db for the latest three months
+GET /api/dashboard
+  -> DashboardHandler validates query
+  -> _get_cached_payload() (900 s in-process cache)
+  -> get_dashboard_payload(query)
+  -> fetch_live_pospal_data(year, month)
+       -> memory cache
+       -> disk Parquet cache
+       -> bundled prewarmed cache
+       -> POS download when refresh is required
+  -> sanitize_live_data()
+  -> dashboard aggregation
+  -> JSON response
 ```
 
-The generator writes `sales`, `waste`, `weather`, and `memberships` tables and creates local financial/member summary CSV files. Generated databases and exported tabular data are intended to remain outside version control.
+### Cache lookup
 
-## Browser-assisted export path
+`fetch_live_pospal_data()` checks, in order:
 
-```text
-Environment credentials
-    │
-    ▼
-requests.Session login with retry/backoff
-    │
-    ▼
-convert session cookies for Selenium
-    │
-    ▼
-headless Chrome export workflows
-    ├─ line-item sales
-    ├─ waste records
-    ├─ membership recharge details
-    ├─ card statistics
-    ├─ member summary text
-    └─ order-level sales tickets
-    │
-    ▼
-verify expected downloads → retry missing export workflows once
-    │
-    ▼
-Excel/CSV parsing → column normalization → date adjustment
-    │
-    ▼
-monthly SQLite database
-```
+1. the in-process monthly cache;
+2. `POSPAL_REPORT_CACHE_DIR`;
+3. `prewarmed_cache/pospal-months/YYYY-MM`;
+4. `.cache/pospal-months/YYYY-MM`.
 
-## Authentication and browser handoff
+A cache entry is reused when it is inside its TTL. Archived months do not expire
+on normal reads.
 
-`login_session()` posts credentials through `requests.Session` and retries login failures with exponential backoff. `transfer_cookies()` converts successful session cookies into Selenium-compatible dictionaries. A WebDriver then opens the portal domain, installs those cookies, and refreshes the page.
+### Store wall clock
 
-This avoids a second form login, but it depends on the target portal accepting the transferred cookies. Credentials are read from environment variables; a missing password falls back to an interactive prompt.
+`modules/pospal_live_data.py` exposes `store_now()` and `store_today()`, which
+read the clock in `STORE_TIMEZONE` (default `Asia/Shanghai`). Cloud containers
+run on UTC, so using the process clock would render "today" as yesterday until
+08:00 Beijing time and "this month" as last month for the first eight hours of
+the 1st. Every preset resolution, TTL decision, and closed-month check goes
+through these helpers.
 
-## Export workflows
+### `allow_stale` fast path
 
-Each report type has a dedicated Selenium function because its navigation and controls differ. Date helpers calculate the requested calendar month and remove `readonly` attributes when a portal date field cannot otherwise be filled.
+`fetch_live_pospal_data(..., allow_stale=True)` returns an expired cached copy
+immediately instead of blocking on a PosPal login plus eleven report downloads.
+Request handlers use it (the tool layer sets `allow_stale=not refresh`) so a
+response fits inside WeChat's ~15 s `callContainer` budget; a background thread
+refreshes the entry afterwards. When no copy exists at all the call still falls
+through to a normal fetch, so cold starts produce data. `force_refresh=True`
+ignores `allow_stale`.
 
-The orchestrator uses a fresh WebDriver for each export while reusing the authenticated requests session. This reduces browser state leakage between report pages. It is sequential, not parallel.
+Reads happen outside the download lock: lookups are read-only and a concurrent
+downloader only improves the cache, so holding the lock would make every
+`allow_stale` reader queue behind an in-flight refresh — exactly the latency the
+flag exists to avoid.
 
-After the first pass, `check_downloads()` checks six expected filenames. `retry_missing_downloads()` maps missing names back to export functions and makes another attempt. Files still absent after that attempt are logged; there is no queue, checkpoint store, or guaranteed recovery.
+The in-memory entry table is bounded by `POSPAL_DASHBOARD_CACHE_MAX_ENTRIES`
+(default 32). Keys include an arbitrary date range, so the bound is what keeps a
+crafted query stream from growing process memory without limit; eviction drops
+entries that never produced a payload first, then the least recently built ones,
+and never drops an entry with an in-flight build.
 
-## Transform and load
+### POS download
 
-`load_excel_data()` provides shared parsing behavior:
+When a refresh is required, `modules/pospal_live_data.py` calls
+`data_scrapy.login_session()` and `download_reports_via_webapi()`, writes exports
+to a temporary directory, and parses them with `load_report_directory()`.
 
-- optional datetime parsing;
-- optional column renaming;
-- optional business-day timestamp adjustment;
-- configurable skipped header rows.
+The download is protected by:
 
-`process_data()` assembles sales, waste, membership, financial, weather, and opening-cost DataFrames. `export_to_database()` converts datetime columns to strings and replaces the corresponding SQLite tables in a monthly database.
+- a process lock around monthly fetches;
+- a current-month TTL of 6 hours;
+- a closed-month TTL of 30 days;
+- a minimum force-refresh interval of 6 hours;
+- optional archive pinning;
+- the POS quota guard.
 
-## Runtime loading
+If a refresh fails and a cached copy exists, the stale copy is returned. If no
+copy exists, the request fails. There is no fabricated fallback.
 
-The Streamlit application does not read the raw exports directly. `modules/data_loader.py` discovers available monthly SQLite files and loads the tables needed by dashboards and the AI Assistant. The Assistant concatenates matching tables across available months before building its business context.
+### Privacy boundary
+
+Parsed data is passed through `sanitize_live_data()` before it enters the cache
+or response. Identifier columns are replaced with stable synthetic labels.
+Product names and business measures remain available for analysis.
+
+## Cache TTL summary
+
+| Cache | Default |
+|---|---:|
+| HTTP dashboard payload | 900 seconds |
+| Current POS month | 6 hours |
+| Historical POS month | 30 days |
+| Minimum force-refresh interval | 6 hours |
+
+`refresh=1` bypasses the HTTP payload cache and requests a data refresh. The
+monthly refresh floor still applies, so a very recent download can be reused.
+
+## Offline prewarmed data
+
+The repository bundles sanitized Parquet months under
+`prewarmed_cache/pospal-months/`. They are the offline demo source. The data
+layer can run without POS credentials only for months present in that cache.
+
+## Synthetic SQLite data
+
+`data/mock/generate_mock_data.py` generates seeded monthly SQLite databases for
+standalone exploration and data-shape testing. It is not called by the dashboard
+or the agent, and it is not a runtime fallback.
+
+Local financial parameters are loaded from the `financial` table through
+`modules/database.py` and `modules/financial.py`. If no usable table exists, the
+financial helper applies documented defaults. On Vercel, `DASHBOARD_FIXED_COST`,
+`DASHBOARD_RAW_MATERIAL_RATIO`, and `DASHBOARD_OPERATING_RATIO` replace SQLite.
+
+## Standalone ingestion utility
+
+`data_scrapy.py` can download and parse POS reports outside the dashboard. The
+default path uses the POS Web API. An optional Selenium path remains for legacy
+portals but is not installed by `requirements.txt`; it is not reproducible from
+the default dependency set.
 
 ## Operational boundaries
 
-- The example portal URL and browser selectors are not a portable connector specification.
-- Several browser steps use fixed waits and depend on page behavior.
-- Failed exports are logged and retried, but the workflow is not transactional.
-- SQLite writes replace tables and are aimed at local analytical use.
-- Pipeline behavior is not covered by the current pytest suite.
-- No scheduler, secrets manager, lineage system, or data-quality dashboard is included.
+- No scheduler, lineage service, or warehouse is included.
+- Cache state is process-local; Vercel instances do not share it.
+- POS exports depend on external portal behavior and quota.
+- Failed refreshes are not transactional.
+- Long date ranges can require multiple monthly downloads and may be slow on a
+  cold cache.

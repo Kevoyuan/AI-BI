@@ -13,7 +13,14 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
-from modules.pospal_live_data import LivePospalData, fetch_live_pospal_data
+from modules.pospal_live_data import (
+    LivePospalData,
+    fetch_live_pospal_data,
+    month_cache_age,
+    month_cache_ttl,
+    store_now,
+    store_today,
+)
 from modules.weather_api import (
     WEATHER_TIMEZONE,
     WeatherApiResult,
@@ -32,14 +39,18 @@ class DashboardQuery:
 
     @classmethod
     def current(cls) -> "DashboardQuery":
-        now = datetime.now()
+        now = store_now()
         return cls(year=now.year, month=now.month)
 
     @classmethod
     def from_preset(cls, preset: str) -> "DashboardQuery":
-        """Build a query for a named time-range preset (today/yesterday/week/month)."""
-        today = date.today()
-        now = datetime.now()
+        """Build a query for a named time-range preset (today/yesterday/before_yesterday/week/last_week/month/last_month).
+
+        Resolved against the store's wall clock (Asia/Shanghai), not the
+        container's UTC clock — otherwise "今日" would drift by a day.
+        """
+        today = store_today()
+        now = store_now()
         if preset == "today":
             d = today.strftime("%Y-%m-%d")
             return cls(year=now.year, month=now.month, date_from=d, date_to=d)
@@ -47,6 +58,10 @@ class DashboardQuery:
             y = today - timedelta(days=1)
             d = y.strftime("%Y-%m-%d")
             return cls(year=now.year, month=now.month, date_from=d, date_to=d)
+        if preset in ("before_yesterday", "day_before_yesterday", "beforeYesterday"):
+            by = today - timedelta(days=2)
+            d = by.strftime("%Y-%m-%d")
+            return cls(year=by.year, month=by.month, date_from=d, date_to=d)
         if preset == "week":
             # Monday → Sunday of the current ISO week
             start = today - timedelta(days=today.weekday())
@@ -54,6 +69,17 @@ class DashboardQuery:
             return cls(year=now.year, month=now.month,
                        date_from=start.strftime("%Y-%m-%d"),
                        date_to=end.strftime("%Y-%m-%d"))
+        if preset in ("last_week", "lastWeek"):
+            # Monday → Sunday of the previous ISO week
+            start = today - timedelta(days=today.weekday() + 7)
+            end = start + timedelta(days=6)
+            return cls(year=start.year, month=start.month,
+                       date_from=start.strftime("%Y-%m-%d"),
+                       date_to=end.strftime("%Y-%m-%d"))
+        if preset in ("last_month", "lastMonth"):
+            if now.month == 1:
+                return cls(year=now.year - 1, month=12)
+            return cls(year=now.year, month=now.month - 1)
         # default: current calendar month
         return cls.current()
 
@@ -90,8 +116,6 @@ def _concat_live_data(parts: list[LivePospalData]) -> LivePospalData:
             return pd.DataFrame()
         return pd.concat(non_empty, ignore_index=True)
 
-    sources = {getattr(part, "source", "unknown") for part in parts}
-    source = sources.pop() if len(sources) == 1 else "mixed_cache"
     return LivePospalData(
         sales=_concat([part.sales for part in parts]),
         loss=_concat([part.loss for part in parts]),
@@ -99,7 +123,6 @@ def _concat_live_data(parts: list[LivePospalData]) -> LivePospalData:
         cards_detail=_concat([part.cards_detail for part in parts]),
         sales_detail=_concat([part.sales_detail for part in parts]),
         payments=_concat([part.payments for part in parts]),
-        source=source,
     )
 
 
@@ -149,42 +172,99 @@ def _filter_by_query(
 
 
 def get_dashboard_payload(
-    query: "DashboardQuery", *, force_refresh: bool = False
+    query: "DashboardQuery",
+    *,
+    force_refresh: bool = False,
+    allow_stale: bool = False,
 ) -> Dict[str, Any]:
     start = _parse_query_date(query.date_from)
     end = _parse_query_date(query.date_to)
     if start and end and start > end:
         raise ValueError("date_from cannot be later than date_to")
     if start and end:
+        month_keys = list(_month_span(start, end))
         live = _concat_live_data([
-            fetch_live_pospal_data(year, month, force_refresh=force_refresh)
-            for year, month in _month_span(start, end)
+            fetch_live_pospal_data(
+                year, month, force_refresh=force_refresh, allow_stale=allow_stale
+            )
+            for year, month in month_keys
         ])
     else:
+        month_keys = [(query.year, query.month)]
         live = fetch_live_pospal_data(
-            query.year, query.month, force_refresh=force_refresh
+            query.year,
+            query.month,
+            force_refresh=force_refresh,
+            allow_stale=allow_stale,
         )
     weather_start, weather_end = _query_weather_span(query)
+    today = datetime.now(ZoneInfo(WEATHER_TIMEZONE)).date()
+    tomorrow = today + timedelta(days=1)
+    frames = []
+    weather_status = "available"
+    weather_message = ""
+    fetched_at = None
+
     if weather_start and weather_end:
         try:
-            weather = fetch_store_daily_weather(
+            # If current month or overlapping recent days, extend to tomorrow for forecast
+            effective_end = max(weather_end, tomorrow) if (weather_start <= today and weather_end >= today - timedelta(days=5)) else weather_end
+            w_res = fetch_store_daily_weather(
                 weather_start,
-                weather_end,
+                effective_end,
                 force_refresh=force_refresh,
             )
+            if not w_res.data.empty:
+                frames.append(w_res.data)
+            weather_status = w_res.status
+            weather_message = w_res.message
+            fetched_at = w_res.fetched_at
         except Exception as exc:  # pragma: no cover - final network safeguard
-            weather = WeatherApiResult(
-                data=pd.DataFrame(),
-                status="unavailable",
-                message=f"虎门天气暂不可用：{exc}",
-            )
+            weather_message = f"示范区天气暂不可用：{exc}"
+            weather_status = "unavailable"
+
+    # Always ensure today and tomorrow are fetched for sidebar display
+    has_today = any(not f.empty and (today in f["日期"].values) for f in frames)
+    if not has_today:
+        try:
+            live_w = fetch_store_daily_weather(today, tomorrow, force_refresh=force_refresh)
+            if not live_w.data.empty:
+                frames.append(live_w.data)
+                if not fetched_at:
+                    fetched_at = live_w.fetched_at
+        except Exception:
+            pass
+
+    if frames:
+        combined_df = (
+            pd.concat(frames, ignore_index=True)
+            .drop_duplicates(subset=["日期"], keep="last")
+            .sort_values("日期", ascending=False)
+            .reset_index(drop=True)
+        )
+        weather = WeatherApiResult(
+            data=combined_df,
+            status=weather_status if weather_status != "unavailable" else "available",
+            message=weather_message or "已获取示范区天气",
+            fetched_at=fetched_at or datetime.now(ZoneInfo(WEATHER_TIMEZONE)).strftime("%Y-%m-%d %H:%M:%S"),
+        )
     else:
         weather = WeatherApiResult(
             data=pd.DataFrame(),
             status="unavailable",
-            message="所选日期尚无可用天气记录",
+            message=weather_message or "所选日期尚无可用天气记录",
         )
-    return build_dashboard_payload(live, query, weather=weather)
+
+    # ``allow_stale`` may have served an expired PosPal copy to stay inside the
+    # WeChat gateway timeout. Flag it so clients can show "更新中" while a
+    # background refresh runs.
+    stale = False
+    for year, month in month_keys:
+        age = month_cache_age(year, month)
+        if age is None or age > month_cache_ttl(year, month):
+            stale = True
+            break
+    return build_dashboard_payload(live, query, weather=weather, stale=stale)
 
 
 def _query_weather_span(query: "DashboardQuery") -> Tuple[date | None, date | None]:
@@ -194,7 +274,11 @@ def _query_weather_span(query: "DashboardQuery") -> Tuple[date | None, date | No
         start = date(query.year, query.month, 1)
         end = date(query.year, query.month, calendar.monthrange(query.year, query.month)[1])
     today = datetime.now(ZoneInfo(WEATHER_TIMEZONE)).date()
-    end = min(end, today)
+    tomorrow = today + timedelta(days=1)
+    if start <= today:
+        end = min(max(end, tomorrow), tomorrow) if end >= today else end
+    else:
+        end = min(end, today)
     if start > end:
         return None, None
     return start, end
@@ -205,6 +289,7 @@ def build_dashboard_payload(
     query: "DashboardQuery",
     *,
     weather: WeatherApiResult | None = None,
+    stale: bool = False,
 ) -> Dict[str, Any]:
     sales = _normalize_sales(live.sales)
     loss = live.loss.copy()
@@ -226,6 +311,18 @@ def build_dashboard_payload(
     sales_payments = _subtract_recharges_from_payments(payments, cards_detail)
 
     financial_params = _load_financial_parameters()
+    full_daily = None
+    if not live.sales.empty:
+        try:
+            full_daily = _build_daily_summary(
+                _normalize_sales(live.sales),
+                live.loss.copy(),
+                live.cards.copy(),
+                financial_params,
+            )
+        except Exception:
+            full_daily = None
+
     daily = _build_daily_summary(sales, loss, cards, financial_params)
     if weather is None:
         weather = WeatherApiResult(
@@ -245,12 +342,6 @@ def build_dashboard_payload(
             logging.getLogger("dashboard").warning("builder %s failed: %s", name, exc)
             return default
 
-    source_labels = {
-        "prewarmed_cache": "脱敏预热缓存",
-        "disk_cache": "脱敏本地缓存",
-        "live_api": "银豹后台接口（实时，已脱敏）",
-        "mixed_cache": "脱敏缓存数据",
-    }
     return {
         "meta": {
             "year": query.year,
@@ -258,15 +349,14 @@ def build_dashboard_payload(
             "dateFrom": query.date_from,
             "dateTo": query.date_to,
             "range": query.label(),
-            "generatedAt": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "source": source_labels.get(
-                getattr(live, "source", "unknown"), "银豹后台接口"
-            ),
+            "generatedAt": store_now().strftime("%Y-%m-%d %H:%M:%S"),
+            "source": "银豹后台接口",
             "weatherSource": weather.provider,
             "weatherStatus": weather.status,
+            "dataStale": stale,
         },
         "kpis": kpis,
-        "kpiDeltas": _safe("kpiDeltas", lambda: _build_kpi_deltas(daily), {}),
+        "kpiDeltas": _safe("kpiDeltas", lambda: _build_kpi_deltas(daily, full_daily, query), {}),
         "cumulative": _safe("cumulative", lambda: _build_cumulative(daily), {}),
         "daily": _records(daily),
         "hourly": _records(_safe("hourly", lambda: _hourly_sales(sales), pd.DataFrame())),
@@ -310,7 +400,7 @@ def build_dashboard_payload(
             lambda: _build_weather_daily(weather),
             {
                 "status": "unavailable",
-                "message": "虎门天气记录暂不可用",
+                "message": "示范区天气记录暂不可用",
                 "latest": None,
                 "days": [],
             },
@@ -434,7 +524,7 @@ def _build_daily_summary(
     if financial_params is None:
         financial_params = _load_financial_parameters()
     daily["商品成本估算"] = daily["商品总价"] * financial_params["原料成本比"]
-    daily["固定支出"] = financial_params["固定支出"]
+    daily["固定支出"] = financial_params["固定支出"] / 30
     daily["净利润估算"] = (
         daily["实收金额"] - daily["商品成本估算"] - daily["固定支出"]
     )
@@ -445,18 +535,30 @@ def _build_daily_summary(
 
 
 def _load_financial_parameters() -> Dict[str, float]:
-    """Load compact deployment settings or fall back to the local databases."""
-    if os.environ.get("VERCEL"):
+    """Resolve the finance parameters used by the daily profit estimate.
+
+    Environment configuration wins over the SQLite ``financial`` table. Cloud
+    containers deliberately do not ship the monthly databases (see
+    ``.dockerignore``), so on that path a SQLite lookup would scan an empty
+    directory on every request, log an error, and silently fall back to the
+    hard-coded defaults — a degradation nobody can see. Explicit environment
+    values make the deployed numbers predictable instead.
+    """
+    env_keys = (
+        "DASHBOARD_FIXED_COST",
+        "DASHBOARD_RAW_MATERIAL_RATIO",
+        "DASHBOARD_OPERATING_RATIO",
+    )
+    if os.environ.get("VERCEL") or any(os.environ.get(key) for key in env_keys):
         return {
             "固定支出": float(os.environ.get("DASHBOARD_FIXED_COST", "5000")),
             "原料成本比": float(os.environ.get("DASHBOARD_RAW_MATERIAL_RATIO", "0.4")),
             "运营管理": float(os.environ.get("DASHBOARD_OPERATING_RATIO", "0.0438")),
         }
 
-    # Keep the existing local/Streamlit behavior without making Streamlit and
-    # the historical SQLite files part of the Vercel function bundle.
-    from modules.financial import get_financial_parameters
+    # Local development: read the finance table from the bundled databases.
     from modules.database import load_financial_data
+    from modules.financial import get_financial_parameters
 
     return get_financial_parameters(load_financial_data())
 
@@ -563,13 +665,79 @@ def _recharge_summary(cards_detail: pd.DataFrame) -> pd.DataFrame:
 # =============================================================================
 
 
-def _build_kpi_deltas(daily: pd.DataFrame) -> Dict[str, Dict[str, float]]:
-    """Compute month-on-month style deltas using the second half vs first half of the month."""
+def _build_kpi_deltas(
+    daily: pd.DataFrame,
+    full_daily: pd.DataFrame | None = None,
+    query: "DashboardQuery | None" = None,
+) -> Dict[str, Any]:
+    """Compute KPI deltas.
+
+    - For single-day queries (e.g. today, yesterday, or a picked day), compares against the previous day (Day-on-Day / DoD).
+    - For multi-day queries, compares the second half vs first half of the selected range.
+    """
     if daily.empty:
         return {}
+
+    def _trend(d: float) -> str:
+        if d > 0.005:
+            return "up"
+        if d < -0.005:
+            return "down"
+        return "flat"
+
+    # 单日环比 (Day-on-Day, DoD)
+    is_single_day = (query and query.date_from and query.date_to and query.date_from == query.date_to) or len(daily) == 1
+    if is_single_day:
+        target_date = str(daily.iloc[0].get("日期", ""))
+        prev_row = None
+        prev_date_str = ""
+        if target_date and full_daily is not None and not full_daily.empty:
+            try:
+                target_dt = pd.to_datetime(target_date)
+                prev_date_str = (target_dt - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+                match = full_daily[full_daily["日期"].astype(str) == prev_date_str]
+                if not match.empty:
+                    prev_row = match.iloc[0]
+            except Exception:
+                pass
+
+        if prev_row is not None:
+            today_row = daily.iloc[0]
+
+            def _dod_delta(field: str) -> float:
+                a = float(prev_row.get(field, 0.0)) if field in prev_row else 0.0
+                b = float(today_row.get(field, 0.0)) if field in today_row else 0.0
+                if a == 0:
+                    return 0.0 if b == 0 else 1.0
+                return (b - a) / a
+
+            rev_d = _dod_delta("实收金额")
+            ord_d = _dod_delta("订单笔数")
+            avg_d = _dod_delta("客单价")
+            prf_d = _dod_delta("净利润估算")
+
+            return {
+                "basis": "yesterday",
+                "basisDate": prev_date_str,
+                "revenue": {"delta": rev_d, "trend": _trend(rev_d)},
+                "orders": {"delta": ord_d, "trend": _trend(ord_d)},
+                "avgTicket": {"delta": avg_d, "trend": _trend(avg_d)},
+                "netProfit": {"delta": prf_d, "trend": _trend(prf_d)},
+            }
+        else:
+            return {
+                "basis": "single_day_no_prev",
+                "revenue": {"delta": 0, "trend": "flat"},
+                "orders": {"delta": 0, "trend": "flat"},
+                "avgTicket": {"delta": 0, "trend": "flat"},
+                "netProfit": {"delta": 0, "trend": "flat"},
+            }
+
+    # 多天：前半程 vs 后半程对比
     half = len(daily) // 2
     if half == 0:
         return {
+            "basis": "flat",
             "revenue": {"delta": 0, "trend": "flat"},
             "orders": {"delta": 0, "trend": "flat"},
             "avgTicket": {"delta": 0, "trend": "flat"},
@@ -585,18 +753,17 @@ def _build_kpi_deltas(daily: pd.DataFrame) -> Dict[str, Dict[str, float]]:
             return 0
         return (b - a) / a
 
-    def _trend(d: float) -> str:
-        if d > 0.02:
-            return "up"
-        if d < -0.02:
-            return "down"
-        return "flat"
+    rev_d = _delta("实收金额")
+    ord_d = _delta("订单笔数")
+    avg_d = _delta("客单价")
+    prf_d = _delta("净利润估算")
 
     return {
-        "revenue": {"delta": _delta("实收金额"), "trend": _trend(_delta("实收金额"))},
-        "orders": {"delta": _delta("订单笔数"), "trend": _trend(_delta("订单笔数"))},
-        "avgTicket": {"delta": _delta("客单价"), "trend": _trend(_delta("客单价"))},
-        "netProfit": {"delta": _delta("净利润估算"), "trend": _trend(_delta("净利润估算"))},
+        "basis": "half_period",
+        "revenue": {"delta": rev_d, "trend": _trend(rev_d)},
+        "orders": {"delta": ord_d, "trend": _trend(ord_d)},
+        "avgTicket": {"delta": avg_d, "trend": _trend(avg_d)},
+        "netProfit": {"delta": prf_d, "trend": _trend(prf_d)},
     }
 
 
@@ -606,7 +773,7 @@ def _weekday_pattern(sales: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame(columns=["日期", "周几", "实收金额", "订单数"])
     df = sales.copy()
     df["日期"] = df["销售时间"].dt.date.astype(str)
-    df["周几"] = df["销售时间"].dt.dayofweek
+    df["周几"] = df["销售时间"].dt.day_of_week
     out = (
         df.groupby(["日期", "周几"], as_index=False)
         .agg(实收金额=("实收金额", "sum"), 订单数=("流水号", "nunique"))
@@ -619,7 +786,7 @@ def _weekend_vs_weekday(sales: pd.DataFrame) -> Dict[str, Any]:
     if sales.empty or "销售时间" not in sales.columns:
         return {"weekdayRevenue": 0, "weekendRevenue": 0, "weekdayOrders": 0, "weekendOrders": 0}
     df = sales.copy()
-    df["_isWeekend"] = df["销售时间"].dt.dayofweek >= 5
+    df["_isWeekend"] = df["销售时间"].dt.day_of_week >= 5
     weekday = df[~df["_isWeekend"]]
     weekend = df[df["_isWeekend"]]
     return {
@@ -1144,7 +1311,7 @@ def _build_payment_mix(
 
 
 def _build_weather_daily(weather: WeatherApiResult) -> Dict[str, Any]:
-    """Return current and historical Humen weather without revenue analysis."""
+    """Return current, tomorrow, and historical Store weather without revenue analysis."""
     base = {
         "status": weather.status,
         "message": weather.message,
@@ -1155,10 +1322,11 @@ def _build_weather_daily(weather: WeatherApiResult) -> Dict[str, Any]:
         "fetchedAt": weather.fetched_at,
     }
     if weather.data.empty:
-        return {**base, "status": "unavailable", "latest": None, "days": []}
+        return {**base, "status": "unavailable", "latest": None, "today": None, "tomorrow": None, "days": []}
 
     frame = weather.data.sort_values("日期", ascending=False)
     today = datetime.now(ZoneInfo(WEATHER_TIMEZONE)).date()
+    tomorrow = today + timedelta(days=1)
 
     def _float(row: pd.Series, name: str) -> float | None:
         value = row.get(name)
@@ -1174,6 +1342,7 @@ def _build_weather_daily(weather: WeatherApiResult) -> Dict[str, Any]:
         return {
             "date": date_text,
             "isToday": weather_date == today,
+            "isTomorrow": weather_date == tomorrow,
             "condition": str(row.get("天气") or "天气未知"),
             "category": str(row.get("天气类型") or "其他"),
             "icon": str(row.get("天气图标") or "◌"),
@@ -1189,13 +1358,22 @@ def _build_weather_daily(weather: WeatherApiResult) -> Dict[str, Any]:
         }
 
     days = [_day(row) for _, row in frame.iterrows()]
-    return {**base, "latest": days[0], "days": days}
+    today_item = next((d for d in days if d["date"] == today.isoformat()), None)
+    tomorrow_item = next((d for d in days if d["date"] == tomorrow.isoformat()), None)
+
+    return {
+        **base,
+        "latest": days[0] if days else None,
+        "today": today_item,
+        "tomorrow": tomorrow_item,
+        "days": days,
+    }
 
 
 def _build_weather_sales(
     daily: pd.DataFrame, weather: WeatherApiResult
 ) -> Dict[str, Any]:
-    """Correlate daily sales with Humen weather to analyze weather impact on revenue."""
+    """Correlate daily sales with Store weather to analyze weather impact on revenue."""
     unavailable = {
         "status": "unavailable",
         "summary": {},
@@ -1533,8 +1711,8 @@ def _build_pospal_overview(
 
     selected_preset = "month"
     if query.date_from and query.date_to:
-        today = date.today().strftime("%Y-%m-%d")
-        yday = (date.today() - timedelta(days=1)).strftime("%Y-%m-%d")
+        today = store_today().strftime("%Y-%m-%d")
+        yday = (store_today() - timedelta(days=1)).strftime("%Y-%m-%d")
         if query.date_from == today and query.date_to == today:
             selected_preset = "today"
         elif query.date_from == yday and query.date_to == yday:
@@ -1607,7 +1785,7 @@ def _split_ticket_modes(sales: pd.DataFrame, sales_detail: pd.DataFrame) -> tupl
 
 
 def _build_marketing_calendar(year: int) -> List[Dict[str, Any]]:
-    today = date.today()
+    today = store_today()
     events = [
         (date(year, 6, 18), "618购物节"),
         (date(year, 6, 19), "端午节"),

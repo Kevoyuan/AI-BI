@@ -1,5 +1,5 @@
 /**
- * Boulangerie Ledger — primary Web Dashboard renderer.
+ * AI-BI — primary Web Dashboard renderer.
  * Fetches the live same-origin Dashboard API and renders the production
  * tabbed interface with native HTML and SVG visualizations.
  */
@@ -3182,7 +3182,7 @@ function downloadJson() {
 }
 
 /* ============================================================
-   HUMEN WEATHER ARCHIVE
+   WEATHER ARCHIVE
    ============================================================ */
 function renderWeatherDaily(weather) {
   if (!els.weatherDaily) return;

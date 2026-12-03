@@ -121,6 +121,7 @@ def _month_end(year: int, month: int) -> date:
     return end - timedelta(days=1)
 
 
+
 def _month_span(start: date, end: date) -> List[Tuple[int, int]]:
     months: List[Tuple[int, int]] = []
     year, month = start.year, start.month
@@ -303,9 +304,9 @@ def _fetch_weather_window(start: date, end: date) -> pd.DataFrame:
     if cached is not None:
         return cached
 
-    from modules.weather_api import fetch_humen_daily_weather
+    from modules.weather_api import fetch_store_daily_weather
 
-    fetched = fetch_humen_daily_weather(start, end)
+    fetched = fetch_store_daily_weather(start, end)
     result = fetched.data if fetched.data is not None else pd.DataFrame()
     _set_window_cache(cache_key, result)
     return result.copy()

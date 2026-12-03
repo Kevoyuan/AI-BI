@@ -1,111 +1,217 @@
 # Agent System
 
-The AI Assistant uses a skill registry, an LLM-based router, and two execution paths: contextual text generation and generated-code data analysis.
+The AI assistant is a LangGraph tool-calling loop backed by an OpenAI-compatible
+chat model. It does not route requests through a separate classifier, generate
+Python, or execute generated code.
 
-## Skill structure
+## Graph
 
-Five skills are currently registered:
-
-| Skill | Type | Purpose |
-|---|---|---|
-| `daily_report` | text | Prepared operational metrics and targets |
-| `deep_analysis` | code | Aggregation, comparison, correlation, and waste analysis |
-| `visualization` | code | Plotly-oriented chart requests |
-| `forecast_alert` | code | Forecast, anomaly, trend, and weather-impact questions |
-| `profit_cost` | code | Profit, break-even, cost, and ROI questions |
-
-A skill directory can contain:
+The graph is defined in `modules/ai_assistant.py`:
 
 ```text
-skills/<name>/
-├── skill.yaml    Name, description, type, and intent keywords
-├── prompt.md     Execution guidance
-├── SKILL.md      Self-contained skill documentation/prompt content
-└── scripts/      Optional deterministic analytical helpers
+START
+  -> answer
+       -> no tool calls -> END
+       -> tool calls    -> tools
+                             -> answer
 ```
 
-`SkillRegistry` scans these directories and exposes their descriptions to the router. The descriptions therefore act as the routing table presented to the LLM.
-
-## Resolve → Execute → Render
-
-```text
-User question
-    │
-    ▼
-RouterAgent.resolve(query, context, history)
-    │
-    ├─ builds a list of registered skill names, types, and descriptions
-    ├─ requests a JSON classification from the configured provider
-    ├─ validates the skill name and requested table names
-    └─ falls back to daily_report if classification fails
-    │
-    ▼
-Selected skill type
-    ├─ text → build system prompt → stream provider response
-    └─ code → DataAnalysisAgent.run()
-                  ├─ build selected DataFrame schemas and samples
-                  ├─ combine schema with skill instructions
-                  ├─ ask the provider for Python code
-                  ├─ execute code in a controlled namespace
-                  ├─ retry once with failure context when needed
-                  └─ ask the provider for a short result summary
-    │
-    ▼
-Streamlit renders answer, code, chart, and result table
+```python
+g = StateGraph(AIState)
+g.add_node("answer", _answer_node)
+g.add_node("tools", ToolNode(TOOLS))
+g.add_edge(START, "answer")
+g.add_conditional_edges("answer", tools_condition)
+g.add_edge("tools", "answer")
 ```
 
-## Router contract
+`answer` builds a system prompt from the compressed dashboard context, binds
+the tool schemas to the model, and appends the current message history.
+`ToolNode` executes the selected tool and returns a `ToolMessage`; the same
+`answer` node then explains the result. There is no separate summarizer agent.
 
-The router asks for:
+## State
 
-```json
-{
-  "skill": "deep_analysis",
-  "reason": "The request compares two data segments.",
-  "required_tables": ["sales", "weather"]
-}
-```
+`AIState` contains:
 
-It validates the selected skill against the live registry and filters table names through a fixed allow-list. Invalid JSON, provider errors, and unknown skills fall back to the text-based `daily_report` route.
+| Field | Purpose |
+|---|---|
+| `messages` | LangGraph message list with the `add_messages` reducer |
+| `context` | Compressed dashboard snapshot for the system prompt |
+| `question` | Initial user question; retained for traceability |
 
-The routing decision is probabilistic when a live LLM is used. The repository tests routing behavior with deterministic mocked provider responses; they do not measure live-model routing accuracy.
+The normal web client owns conversation history. It sends up to ten recent
+messages with each request. `_normalize_history()` in `web_dashboard_server.py`
+drops turns with an unknown role, non-string content, or empty text, keeps the
+last ten, truncates each message to 6000 characters, and only then passes the
+result to `stream_answer()`. `stream_answer()` applies the same ten-message
+window again so direct callers get the same bound.
 
-## Router evaluation
+`MemorySaver` is available only when a caller supplies `thread_id` and omits
+history. This prevents the same messages from being stored twice. The browser
+UI uses client history, so it does not activate the checkpointer.
 
-`evals/router_cases.yaml` contains 40 labelled examples across all five skills. `evals/run_router_eval.py --mode mock` routes each case through `RouterAgent` with a provider that returns the case label. This checks case loading, report generation, per-skill accounting, and confusion output; it intentionally does not measure model quality.
+## Tools
 
-`evals/run_router_eval.py --mode live` uses the configured provider and reports the same metrics against the live LLM. It exits with a clear credential message when the selected provider key is missing. Results depend on the provider, model, prompt, and case set, so they should be treated as a local snapshot rather than a benchmark.
+`TOOLS` contains three deterministic tools:
 
-## Text path
+### `fetch_pospal_data`
 
-`ContextBuilder` computes a Markdown summary from loaded data, including recent revenue, order count, average check, waste, membership recharge, targets, and financial parameters when the relevant columns exist. The daily-report skill prompt and this context become the system prompt for a streaming provider call.
+Fetches dashboard data for a preset, month, single date, or date range. It
+supports `digest`, `chart`, `summary`, `full`, and `raw` scopes, optional
+refresh, and optional month archiving. It delegates to
+`modules.dashboard_api.get_dashboard_payload()` and therefore shares the same
+cache and POS data path as the dashboard.
 
-## Code path
+It always calls the payload builder with `allow_stale=not refresh`, so an expired
+local copy is returned immediately instead of holding the request open for a
+PosPal login plus eleven report downloads — that path exceeds WeChat's ~15 s
+`callContainer` budget.
 
-`DataAnalysisAgent` gives the provider:
+### `run_analysis`
 
-- the selected skill prompt;
-- table names, column types, and sample rows;
-- recent conversation context;
-- the current analytical question;
-- on retry, the failed code and its error message.
+Dispatches one of six preset analyses:
 
-Generated code may set `result` and/or `fig`. The execution namespace starts with `dfs`, Pandas, NumPy, Plotly Express, Plotly graph objects, and datetime helpers. This is a controlled execution namespace, not process isolation. See [Security](security.md).
+| Analysis | Implementation |
+|---|---|
+| `forecast` | `skills/forecast_alert/scripts/prediction.py` |
+| `weather` | `weather_impact_summary()` and weather alerts |
+| `basket` | `analyze_basket_cross_sell()` |
+| `hourly` | `analyze_hourly_traffic()` |
+| `abc` | `analyze_product_abc()` |
+| `recharge` | `analyze_recharge_health()` |
 
-## Provider abstraction
+### `query_product_sales`
 
-`BaseProvider` defines regular generation, chat, and streaming chat methods. The factory currently supports:
+Looks up a single product's sales rows, rename history, volume trend, and loss
+records. Accepts a name or barcode and an optional date window. It exists because
+the six preset analyses aggregate by category; "how did this one product do" is
+a different query shape that would otherwise force the model to request `raw`
+rows and aggregate them in prose.
 
-- a DeepSeek/OpenAI-compatible provider selected by default;
-- Gemini when `LLM_PROVIDER=gemini`.
+The model chooses the tool and arguments. Business calculations remain in
+explicit Python functions, so they can be tested without a model call.
 
-Provider selection and credentials come from environment variables. Tests replace providers with mocks, so agent contract tests can run without network calls or API keys.
+## Bounded execution
+
+`ToolNode` receives `GRAPH_TOOLS`, not the raw tools. Each entry is a
+`StructuredTool` built by `_bounded()` that keeps the same name, description, and
+JSON schema but adds two limits:
+
+- **deadline** — `AI_TOOL_TIMEOUT_SECONDS` (default 90) wraps the async call in
+  `asyncio.wait_for`. Without it a tool could hold the graph open forever, since
+  `DEEPSEEK_TIMEOUT_SECONDS` only bounds the model call and has already elapsed.
+- **concurrency** — `AI_MAX_CONCURRENT_TOOLS` (default 4) slots, acquired inside
+  the worker thread. `wait_for` cannot kill a thread that is already running the
+  body, so the slot limit is what prevents a slow month download from spawning an
+  unbounded pile of threads. A call that cannot get a slot within 5 seconds is
+  rejected instead of queuing behind it.
+
+A deadline, a full slot table, or any exception inside the tool is **returned as
+data** — `{"tool": ..., "ok": false, "error": ...}` — rather than raised.
+`ToolNode` does not convert an arbitrary exception into a `ToolMessage`; it
+propagates and aborts the whole answer. Returning the failure keeps the model in
+the loop so it can tell the user what to retry.
+
+The synchronous body stays available for `.invoke()`, which is why the unit tests
+and any non-LangGraph caller can call the tools directly without a deadline.
+
+## Step cap
+
+`AI_MAX_GRAPH_STEPS` (default 12) is passed as `recursion_limit` on every run. One
+`answer -> tools -> answer` cycle costs two steps, so 12 allows five tool rounds.
+When the cap is reached the stream ends with an actionable message
+("拆成更具体的小问题") rather than a stack trace; without an explicit limit
+LangGraph would default to 25 and a looping model would spend 25 model calls
+before stopping.
+
+## Output budget
+
+`AI_MAX_OUTPUT_TOKENS` (default 4096) sets `max_tokens`. The system prompt asks
+for a complete diagnosis, and the earlier hardcoded 1500 truncated answers
+mid-sentence. The value is part of the client cache key, so changing it takes
+effect without a restart.
+
+## Context assembly
+
+`build_context_from_payload()` converts the dashboard JSON into a compact text
+snapshot containing:
+
+- range and data source;
+- core KPIs;
+- alerts;
+- top products;
+- category margin;
+- weekday pattern;
+- operating efficiency;
+- slow-moving products.
+
+`SYSTEM_TEMPLATE` adds operating guidance, tool-use rules, and the supported
+artifact formats. `DOMAIN_KNOWLEDGE` contains thresholds and retail heuristics;
+it is not a runtime skill registry.
+
+## Streaming
+
+`stream_answer()` runs the graph with `stream_mode="messages"` and yields:
+
+- `{"status": "tool", ...}` when a tool call starts;
+- `{"token": ...}` for answer text;
+- `{"usage": ...}` with token counts and estimated cost when the provider
+  returns usage metadata.
+
+`web_dashboard_server.py` writes these events as SSE and terminates the response
+with `[DONE]`. The server applies a configurable end-to-end timeout through
+`AI_STREAM_TIMEOUT_SECONDS` and returns a generic error event rather than
+exposing internal exception text.
 
 ## Error behavior
 
-- Router/provider/parsing failure: use `daily_report` and include the fallback reason.
-- Generated-code failure: return the error to the LLM for one repair attempt.
-- Final analysis failure: return an error field and a user-facing explanation.
-- Summary-generation failure: return a direct string representation of the computed result.
+- Missing API key: HTTP 503 before the stream starts.
+- Invalid or oversized JSON body: HTTP 400 or 413.
+- Analysis exception: `run_analysis` returns an `error` field for the model to
+  explain.
+- Tool deadline exceeded, all slots busy, or a tool raising: the bounded wrapper
+  returns `{"ok": false, "error": ...}` so the model can explain and suggest a
+  retry, instead of the graph aborting into a generic server error.
+- Step cap reached: `GraphRecursionError` is caught in `stream_answer()`, which
+  emits an `{"error": ...}` event asking the user to split the question.
+- Provider or stream failure: the server logs the exception and sends a generic
+  SSE error event, followed by `[DONE]`.
+- Timeout: the server stops the stream and sends an error event.
+- Download failure with a cached month available: the data layer serves the
+  stale cache. Without cached data, the request fails.
+- Shared job directory unwritable: `ai_jobs` logs a warning and keeps writing to
+  memory, so a broken volume degrades polling rather than the answer.
 
-These behaviors handle common failures but do not impose time, memory, or operating-system resource limits.
+## Background jobs
+
+`/api/ai/chat-json` collects the stream in a thread and returns `202` with a job
+id; the client polls `/api/ai/result?jobId=...`. The registry stores records in
+module memory by default. Set `AI_JOB_STORE_DIR` to a directory every replica can
+see and records are additionally written with an atomic `os.replace`, so a poll
+can be answered by any replica and a finished job survives a restart until
+`AI_JOB_TTL_SECONDS` expires. `purge_store()` sweeps orphan records at startup.
+
+## Testing
+
+Tests replace `ChatOpenAI` with a deterministic fake. They cover:
+
+- direct answer and streamed tokens;
+- one real `answer -> tools -> answer` cycle, asserting the tool actually ran;
+- two-turn `MemorySaver` behavior;
+- tool argument parsing and dispatch;
+- tool deadline expiry and slot exhaustion;
+- the step cap producing an actionable error;
+- SSE success, error, timeout, and HTTP input boundaries;
+- static path traversal rejection;
+- job records visible across a simulated second replica.
+
+Tests do not measure live-model tool-selection accuracy. There is no labelled
+router evaluation set because there is no router component.
+
+## Components that are not present
+
+This version does not contain `RouterAgent`, `SkillRegistry`,
+`DataAnalysisAgent`, provider factories, generated-code execution, Plotly
+rendering, Streamlit pages, or an `evals/` router suite. Documentation that
+describes those components applies to an older architecture.

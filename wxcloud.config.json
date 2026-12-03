@@ -1,0 +1,8 @@
+{
+  "type": "run",
+  "server": {
+    "port": 80,
+    "buildDir": ".",
+    "versionRemark": "retail-bi-api：共享密码访问 + OpenID 白名单"
+  }
+}

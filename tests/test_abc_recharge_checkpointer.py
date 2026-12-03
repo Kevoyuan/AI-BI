@@ -72,10 +72,12 @@ def test_tool_exception_fallback(monkeypatch):
     assert "底层计算崩溃" in res["error"]
 
 
-def test_langgraph_checkpointer_thread_session(monkeypatch):
+def test_langgraph_checkpointer_preserves_two_turns(monkeypatch):
     from langchain_core.messages import AIMessage, AIMessageChunk
     from langchain_core.language_models.chat_models import BaseChatModel
     from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
+
+    seen_messages = []
 
     class FakeMemoryLLM(BaseChatModel):
         @property
@@ -89,17 +91,26 @@ def test_langgraph_checkpointer_thread_session(monkeypatch):
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content="答复内容"))])
 
         def _stream(self, messages, stop=None, run_manager=None, **kwargs):
-            yield ChatGenerationChunk(message=AIMessageChunk(content="测试答复"), text="测试答复")
+            seen_messages.append([str(getattr(message, "content", "")) for message in messages])
+            text = f"答复{len(seen_messages)}"
+            yield ChatGenerationChunk(message=AIMessageChunk(content=text), text=text)
 
     monkeypatch.setattr(ai, "ChatOpenAI", FakeMemoryLLM)
 
-    # Test thread_id streaming
-    async def run():
+    async def collect(question):
         tokens = []
-        async for chunk in ai.stream_answer("你好", "上下文快照", thread_id="test_session_1"):
+        async for chunk in ai.stream_answer(
+            question, "上下文快照", thread_id="test_session_two_turns"
+        ):
             if "token" in chunk:
                 tokens.append(chunk["token"])
         return "".join(tokens)
 
-    output = asyncio.run(run())
-    assert output == "测试答复"
+    first = asyncio.run(collect("第一轮"))
+    second = asyncio.run(collect("第二轮"))
+
+    assert first == "答复1"
+    assert second == "答复2"
+    assert any("第一轮" in message for message in seen_messages[1])
+    assert any("答复1" in message for message in seen_messages[1])
+    assert any("第二轮" in message for message in seen_messages[1])

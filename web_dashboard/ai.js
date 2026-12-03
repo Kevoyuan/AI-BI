@@ -1,5 +1,5 @@
 /**
- * Boulangerie Ledger — AI Assistant drawer.
+ * AI-BI — AI Assistant drawer.
  * Reads the live dashboard payload from window.DashboardState, streams
  * answers from /api/ai/chat (SSE) and renders a safe, minimal markdown.
  */
@@ -356,7 +356,7 @@ const AI = (() => {
       id: `session-${stamp}-${Math.random().toString(36).slice(2, 8)}`,
       title: "新对话",
       messages: [],
-      usage: { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, cacheSavingsUsd: 0 },
+      usage: { inputTokens: 0, cacheHitTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostCny: 0, cacheSavingsCny: 0 },
       createdAt: stamp,
       updatedAt: stamp,
     };
@@ -418,12 +418,12 @@ const AI = (() => {
 
   function renderUsage() {
     const usage = currentSession()?.usage || {};
-    const cost = Number(usage.costUsd || 0).toFixed(4);
+    const cost = Number(usage.estimatedCostCny || 0).toFixed(4);
     const locale = win.I18n?.language === "en" ? "en-US" : "zh-CN";
     const tokens = Number(usage.totalTokens || 0).toLocaleString(locale);
-    const savings = Number(usage.cacheSavingsUsd || 0);
-    const savedText = savings > 0 ? ` · ${t("缓存节省")} $${savings.toFixed(4)}` : "";
-    const text = `${t("本会话成本")} $${cost} · ${tokens} ${t("tokens")}${savedText}`;
+    const savings = Number(usage.cacheSavingsCny || 0);
+    const savedText = savings > 0 ? ` · ${t("缓存节省")} ¥${savings.toFixed(4)}` : "";
+    const text = `${t("本会话成本")} ¥${cost} · ${tokens} ${t("tokens")}${savedText}`;
     if (els.costSummary) els.costSummary.textContent = text;
   }
 
@@ -481,12 +481,12 @@ const AI = (() => {
   function recordUsage(usage) {
     const session = currentSession();
     if (!session || !usage) return;
-    const numeric = ["inputTokens", "cachedInputTokens", "outputTokens", "totalTokens", "costUsd", "cacheSavingsUsd"];
+    const numeric = ["inputTokens", "cacheHitTokens", "outputTokens", "totalTokens", "estimatedCostCny", "cacheSavingsCny"];
     numeric.forEach((key) => {
       const value = Number(usage[key] || 0);
       if (Number.isFinite(value)) session.usage[key] = Number(session.usage[key] || 0) + value;
     });
-    session.usage.priceVersion = usage.priceVersion || session.usage.priceVersion || "env-configured";
+    session.usage.pricingVersion = usage.pricingVersion || session.usage.pricingVersion || "env-configured";
     session.usage.model = usage.model || session.usage.model || "";
     persistCurrent();
   }
@@ -557,7 +557,7 @@ const AI = (() => {
     const session = currentSession();
     if (session) {
       session.title = "新对话";
-      session.usage = { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0, cacheSavingsUsd: 0 };
+      session.usage = { inputTokens: 0, cacheHitTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostCny: 0, cacheSavingsCny: 0 };
     }
     persistCurrent();
     renderHistory();

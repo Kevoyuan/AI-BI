@@ -1,4 +1,4 @@
-"""Free daily weather data for Humen, Dongguan via Open-Meteo.
+"""Free daily weather data for the store location via Open-Meteo.
 
 The client intentionally has no API-key dependency.  It uses the Archive API
 for older dates and the Forecast API for the most recent few days, then
@@ -20,10 +20,12 @@ import pandas as pd
 import requests
 
 
-HUMEN_LATITUDE = float(os.environ.get("STORE_WEATHER_LATITUDE", "22.81899"))
-HUMEN_LONGITUDE = float(os.environ.get("STORE_WEATHER_LONGITUDE", "113.67306"))
-HUMEN_LOCATION = os.environ.get("STORE_WEATHER_LOCATION", "示范城市 · 示范区")
-WEATHER_TIMEZONE = "Asia/Shanghai"
+# Placeholder coordinates for a sample city. Point these at your own store via
+# STORE_WEATHER_LATITUDE / STORE_WEATHER_LONGITUDE before relying on weather data.
+STORE_LATITUDE = float(os.environ.get("STORE_WEATHER_LATITUDE", "31.2304"))
+STORE_LONGITUDE = float(os.environ.get("STORE_WEATHER_LONGITUDE", "121.4737"))
+STORE_LOCATION = os.environ.get("STORE_WEATHER_LOCATION", "示范城市 · 示范区")
+WEATHER_TIMEZONE = os.environ.get("STORE_TIMEZONE", "Asia/Shanghai")
 ARCHIVE_URL = os.environ.get(
     "OPEN_METEO_ARCHIVE_URL", "https://archive-api.open-meteo.com/v1/archive"
 )
@@ -49,15 +51,15 @@ class WeatherApiResult:
     status: str
     message: str
     provider: str = "Open-Meteo"
-    location: str = HUMEN_LOCATION
-    latitude: float = HUMEN_LATITUDE
-    longitude: float = HUMEN_LONGITUDE
+    location: str = STORE_LOCATION
+    latitude: float = STORE_LATITUDE
+    longitude: float = STORE_LONGITUDE
     fetched_at: str | None = None
 
 
 _CACHE: Dict[Tuple[str, str, float, float], Tuple[float, WeatherApiResult]] = {}
 _SESSION = requests.Session()
-_SESSION.headers.update({"User-Agent": "bllz-analytics/1.0 weather-impact"})
+_SESSION.headers.update({"User-Agent": "retail-bi/1.0 weather-impact"})
 
 
 def _china_today() -> date:
@@ -87,7 +89,7 @@ def fetch_store_daily_weather(
     *,
     force_refresh: bool = False,
 ) -> WeatherApiResult:
-    """Fetch normalized daily weather for Humen without requiring an API key."""
+    """Fetch normalized daily weather for the store without requiring an API key."""
     if isinstance(start_date, datetime):
         start_date = start_date.date()
     if isinstance(end_date, datetime):
@@ -102,8 +104,8 @@ def fetch_store_daily_weather(
     key = (
         start_date.isoformat(),
         end_date.isoformat(),
-        HUMEN_LATITUDE,
-        HUMEN_LONGITUDE,
+        STORE_LATITUDE,
+        STORE_LONGITUDE,
     )
     now = time.monotonic()
     today = _china_today()
@@ -160,9 +162,9 @@ def fetch_store_daily_weather(
         )
         status = "partial" if errors else "available"
         message = (
-            f"已获取虎门 {len(data)} 天天气；部分日期获取失败"
+            f"已获取门店 {len(data)} 天天气；部分日期获取失败"
             if errors
-            else f"已获取虎门 {len(data)} 天天气"
+            else f"已获取门店 {len(data)} 天天气"
         )
     else:
         data = pd.DataFrame()
@@ -183,8 +185,8 @@ def fetch_store_daily_weather(
 
 def _request_daily_weather(url: str, start_date: date, end_date: date) -> Dict[str, Any]:
     params = {
-        "latitude": HUMEN_LATITUDE,
-        "longitude": HUMEN_LONGITUDE,
+        "latitude": STORE_LATITUDE,
+        "longitude": STORE_LONGITUDE,
         "start_date": start_date.isoformat(),
         "end_date": end_date.isoformat(),
         "daily": DAILY_FIELDS,
@@ -208,7 +210,7 @@ def _request_daily_weather(url: str, start_date: date, end_date: date) -> Dict[s
             last_error = exc
             if attempt < 2:
                 time.sleep(0.25 * (2**attempt))
-    raise requests.RequestException(f"虎门天气获取失败：{last_error}")
+    raise requests.RequestException(f"门店天气获取失败：{last_error}")
 
 
 def _parse_daily_response(payload: Dict[str, Any], *, data_type: str) -> pd.DataFrame:
@@ -286,6 +288,3 @@ def describe_weather(code: int, precipitation: float = 0) -> Tuple[str, str, str
             return "中雨", "中雨", "🌧"
         return "小雨", "小雨", "🌦"
     return "天气未知", "其他", "◌"
-
-# Backwards-compatible alias
-fetch_humen_daily_weather = fetch_store_daily_weather

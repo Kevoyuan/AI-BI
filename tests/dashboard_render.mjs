@@ -70,11 +70,11 @@ const mock = {
   },
   weatherDaily: {
     status: "available",
-    message: "已获取虎门 2 天天气",
+    message: "已获取门店 2 天天气",
     provider: "Open-Meteo",
     location: "示范城市 · 示范区",
-    latitude: 22.81899,
-    longitude: 113.67306,
+    latitude: 31.2304,
+    longitude: 121.4737,
     fetchedAt: "2025-06-07 08:30:00",
     latest: {date: "2025-06-07", isToday: true, condition: "中雨", category: "中雨", icon: "🌧", temperatureMax: 31.2, temperatureMin: 24.1, temperatureMean: 27.5, precipitation: 18.2, rain: 17.8, precipitationHours: 5, sunshineHours: 3.5, windSpeedMax: 22.4, dataType: "近期/预报"},
     days: [

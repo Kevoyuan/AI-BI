@@ -1,0 +1,31 @@
+.git
+.git/**
+.gitignore
+.venv
+.venv/**
+.vercel
+.vercel/**
+.gstack
+.gstack/**
+.workbuddy
+.workbuddy/**
+__pycache__
+*.py[cod]
+.pytest_cache
+.coverage
+.DS_Store
+.env
+.env.*
+tests
+docs
+node_modules
+.cache
+artifacts/
+design-qa.md
+
+# Real operational databases never ship in the image. Financial parameters for
+# cloud deployments come from DASHBOARD_* environment variables instead, so the
+# container does not fall back to an empty SQLite read on every request.
+database/*.db
+database/*.xlsx
+database/*.csv

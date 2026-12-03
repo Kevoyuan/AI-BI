@@ -18,6 +18,7 @@ Caching (saves PosPal quota):
 
 from __future__ import annotations
 
+import calendar
 import json
 import logging
 import os
@@ -27,9 +28,10 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Dict, Tuple
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
@@ -42,6 +44,22 @@ from modules.privacy import sanitize_live_data
 logger = logging.getLogger(__name__)
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
+# Cloud containers (WeChat Cloud Hosting, Vercel, Docker) run on UTC while the
+# shop trades on Beijing time. Every "today" / "current month" decision must use
+# the store's wall clock: otherwise "今日" renders yesterday until 08:00 Beijing
+# time and "本月" renders last month for the first eight hours of the 1st.
+STORE_TIMEZONE = ZoneInfo(os.environ.get("STORE_TIMEZONE", "Asia/Shanghai"))
+
+
+def store_now() -> datetime:
+    """Current wall-clock time at the store (naive, Asia/Shanghai by default)."""
+    return datetime.now(STORE_TIMEZONE).replace(tzinfo=None)
+
+
+def store_today() -> date:
+    """Current calendar date at the store."""
+    return store_now().date()
+
 
 @dataclass
 class LivePospalData:
@@ -51,7 +69,6 @@ class LivePospalData:
     cards_detail: pd.DataFrame
     sales_detail: pd.DataFrame
     payments: pd.DataFrame = field(default_factory=pd.DataFrame)
-    source: str = "unknown"
 
 
 # (year, month) -> (cached_at_epoch, LivePospalData, archived_flag).
@@ -112,7 +129,6 @@ def _clone_live(live: LivePospalData) -> LivePospalData:
         cards_detail=live.cards_detail.copy(deep=True),
         sales_detail=live.sales_detail.copy(deep=True),
         payments=live.payments.copy(deep=True),
-        source=getattr(live, "source", "unknown"),
     )
 
 
@@ -127,13 +143,15 @@ def _download_month(year: int, month: int) -> LivePospalData:
             year,
             month,
         )
-        live = load_report_directory(Path(tmp_dir))
-        live.source = "live_api"
-        return live
+        return load_report_directory(Path(tmp_dir))
 
 
 def fetch_live_pospal_data(
-    year: int, month: int, *, force_refresh: bool = False
+    year: int,
+    month: int,
+    *,
+    force_refresh: bool = False,
+    allow_stale: bool = False,
 ) -> LivePospalData:
     """Fetch and parse a month of PosPal data without creating a database.
 
@@ -142,46 +160,81 @@ def fetch_live_pospal_data(
     filter and mutate without poisoning the cache. Pass force_refresh=True
     (typically wired to a user-driven "刷新" button) to drop the cached entry
     and re-download.
+
+    ``allow_stale=True`` is the low-latency path for request handlers: an
+    expired cached copy (memory or disk) is returned immediately instead of
+    blocking on a PosPal login + six report downloads, which comfortably
+    exceeds WeChat Cloud Hosting's ~15s callContainer ceiling. The caller is
+    expected to refresh in a background thread. When no copy exists at all the
+    call falls through to a normal fetch so cold starts still produce data.
+    Ignored when ``force_refresh`` is set.
     """
     key = (year, month)
-    with _DOWNLOAD_LOCK:
-        now = time.time()
-        cached = _MONTHLY_CACHE.get(key)
-        disk_cached = _load_disk_cache(year, month)
-        if disk_cached and (cached is None or disk_cached[0] > cached[0]):
-            cached = disk_cached
+    normal_ttl = _cache_ttl_seconds(year, month)
+    refresh_floor = max(
+        MIN_FORCE_REFRESH_INTERVAL_SECONDS,
+        normal_ttl if _is_closed_month(year, month) else 0,
+    )
+
+    def _usable(entry, now: float) -> bool:
+        cached_at, live, archived = entry
+        # Archived months are pinned: never expire on normal reads, and
+        # even force_refresh cannot bypass the free-quota floor.
+        if archived and not force_refresh:
+            return True
+        # If this is a closed historical month, but was cached before that month
+        # actually completed (e.g. prewarmed on day 29/30), do not treat it as fresh.
+        if _is_closed_month(year, month) and cached_at < _month_end_timestamp(year, month):
+            return False
+        age = max(now - cached_at, 0)
+        return (not force_refresh and age < normal_ttl) or (
+            force_refresh and age < refresh_floor
+        )
+
+    # Cache lookups run *outside* the download lock: they are read-only, and a
+    # concurrent downloader only ever improves the cache. Holding the lock here
+    # would make every allow_stale reader queue behind an in-flight refresh —
+    # exactly the latency we are trying to avoid.
+    cached = _MONTHLY_CACHE.get(key)
+    if cached is not None and _usable(cached, time.time()):
+        return _clone_live(cached[1])
+
+    disk_cached = _load_disk_cache(year, month)
+    if disk_cached and (cached is None or disk_cached[0] > cached[0]):
+        cached = disk_cached
+        with _DOWNLOAD_LOCK:
             _MONTHLY_CACHE[key] = disk_cached
 
-        if cached is not None:
-            cached_at, live, archived = cached
-            # Also protect entries inserted by older processes before the
-            # privacy boundary was introduced.
-            live = sanitize_live_data(live)
-            cached = (cached_at, live, archived)
-            _MONTHLY_CACHE[key] = cached
-            age = max(now - cached_at, 0)
-            # Archived months are pinned: never expire on normal reads, and
-            # even force_refresh cannot bypass the free-quota floor.
-            if archived and not force_refresh:
-                return _clone_live(live)
-            normal_ttl = _cache_ttl_seconds(year, month)
-            refresh_floor = max(
-                MIN_FORCE_REFRESH_INTERVAL_SECONDS,
-                normal_ttl if _is_closed_month(year, month) else 0,
+    if cached is not None:
+        if _usable(cached, time.time()):
+            return _clone_live(cached[1])
+        if allow_stale and not force_refresh:
+            logger.info(
+                "银豹 %04d-%02d 缓存已过期（>%ds），先返回陈旧副本，后台刷新",
+                year, month, normal_ttl,
             )
-            if (not force_refresh and age < normal_ttl) or (
-                force_refresh and age < refresh_floor
-            ):
-                return _clone_live(live)
+            return _clone_live(cached[1])
+
+    with _DOWNLOAD_LOCK:
+        now = time.time()
+        # Re-check inside the lock: another thread may have finished the
+        # download while we were reading parquet files off disk.
+        fresh = _MONTHLY_CACHE.get(key)
+        if fresh is None:
+            fresh = _load_disk_cache(year, month)
+            if fresh is not None:
+                _MONTHLY_CACHE[key] = fresh
+        if fresh is not None and _usable(fresh, now):
+            return _clone_live(fresh[1])
 
         try:
             live = sanitize_live_data(_download_month(year, month))
         except Exception:
-            if cached is not None:
+            if fresh is not None:
                 logger.exception(
                     "银豹月报刷新失败，使用本地陈旧缓存: %04d-%02d", year, month
                 )
-                return _clone_live(cached[1])
+                return _clone_live(fresh[1])
             raise
 
         cached_at = time.time()
@@ -191,8 +244,14 @@ def fetch_live_pospal_data(
         return _clone_live(live)
 
 
+def _month_end_timestamp(year: int, month: int) -> float:
+    _, last_day = calendar.monthrange(year, month)
+    dt = datetime(year, month, last_day, 23, 59, 59, tzinfo=STORE_TIMEZONE)
+    return dt.timestamp()
+
+
 def _is_closed_month(year: int, month: int) -> bool:
-    today = date.today()
+    today = store_today()
     return (year, month) < (today.year, today.month)
 
 
@@ -213,6 +272,19 @@ def _legacy_pickle_path(year: int, month: int) -> Path:
     return REPORT_CACHE_DIR / f"{year:04d}-{month:02d}.pickle"
 
 
+def _sanitize_entry(
+    entry: Tuple[float, LivePospalData, bool]
+) -> Tuple[float, LivePospalData, bool]:
+    """Re-apply the privacy boundary to a cache entry loaded from disk.
+
+    Covers parquet/pickle files written by an older process before
+    ``modules.privacy`` existed, plus the bundled prewarmed cache — that copy is
+    sanitised at build time but cannot be verified at runtime.
+    """
+    cached_at, live, archived = entry
+    return cached_at, sanitize_live_data(live), archived
+
+
 def _load_disk_cache(
     year: int, month: int
 ) -> Tuple[float, LivePospalData, bool] | None:
@@ -220,17 +292,16 @@ def _load_disk_cache(
 
     Legacy pickles are lazily migrated to the parquet layout — the data is
     re-saved in the new format without any extra PosPal download.
-    Returns ``(cached_at, live, archived)`` or ``None``.
+    Returns ``(cached_at, live, archived)`` or ``None``. Every entry passes
+    through :func:`_sanitize_entry` before it can reach the cache.
     """
     cached = _load_parquet_cache(year, month)
     if cached is not None:
-        return cached
+        return _sanitize_entry(cached)
     legacy = _load_legacy_pickle(year, month)
     if legacy is None:
         return None
     cached_at, live = legacy
-    live = sanitize_live_data(live)
-    live.source = "disk_cache"
     archived = (year, month) in _ARCHIVE_MONTHS
     if _save_disk_cache(year, month, cached_at, live, archived=archived):
         # Only drop the legacy pickle once the parquet copy is safely on disk.
@@ -238,7 +309,7 @@ def _load_disk_cache(
             _legacy_pickle_path(year, month).unlink(missing_ok=True)
         except OSError:
             pass
-    return cached_at, live, archived
+    return _sanitize_entry((cached_at, live, archived))
 
 
 def _load_parquet_cache(
@@ -260,16 +331,7 @@ def _load_parquet_cache(
             frames = {
                 field: pd.read_parquet(path / f"{field}.parquet") for field in _LIVE_FIELDS
             }
-            live = sanitize_live_data(
-                LivePospalData(
-                    **frames,
-                    source=(
-                        "prewarmed_cache"
-                        if "prewarmed_cache" in str(path)
-                        else "disk_cache"
-                    ),
-                )
-            )
+            live = LivePospalData(**frames)
             return float(meta["cached_at"]), live, bool(meta.get("archived", False))
         except Exception:
             logger.warning("忽略无法读取的银豹月报缓存: %s", path, exc_info=True)
@@ -334,7 +396,6 @@ def _save_disk_cache(
     Returns ``True`` on success so callers can decide whether a legacy pickle
     is safe to delete (migration must not destroy the only disk copy).
     """
-    live = sanitize_live_data(live)
     path = _disk_cache_path(year, month)
     path.parent.mkdir(parents=True, exist_ok=True)
     temp_path = path.with_name(path.name + ".tmp")
@@ -381,7 +442,7 @@ def archive_month(year: int, month: int) -> bool:
             cached = disk_cached
             _MONTHLY_CACHE[key] = disk_cached
         if cached is None:
-            live = sanitize_live_data(_download_month(year, month))
+            live = _download_month(year, month)
             cached_at = now
         else:
             cached_at, live, _archived = cached
@@ -416,6 +477,24 @@ def invalidate_month_cache(year: int | None = None, month: int | None = None) ->
 def monthly_cache_size() -> int:
     """Number of months currently held in the in-memory cache (for diagnostics)."""
     return len(_MONTHLY_CACHE)
+
+
+def month_cache_age(year: int, month: int) -> float | None:
+    """Seconds since a month bundle was fetched, or ``None`` when uncached.
+
+    Used by the dashboard to flag ``allow_stale`` payloads as provisional.
+    """
+    entry = _MONTHLY_CACHE.get((year, month))
+    if entry is None:
+        entry = _load_disk_cache(year, month)
+    if entry is None:
+        return None
+    return max(time.time() - entry[0], 0.0)
+
+
+def month_cache_ttl(year: int, month: int) -> int:
+    """TTL in seconds that a month bundle is considered fresh."""
+    return _cache_ttl_seconds(year, month)
 
 
 def load_report_directory(report_dir: Path) -> LivePospalData:
