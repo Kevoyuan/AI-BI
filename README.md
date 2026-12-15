@@ -22,10 +22,10 @@ python web_dashboard_server.py --host 127.0.0.1 --port 8600 --no-prewarm
 On Windows PowerShell, use `py -3.11 -m venv .venv` and `.\.venv\Scripts\Activate.ps1` for the two environment commands. The other steps are the same.
 
 1. Open [localhost:8600](http://127.0.0.1:8600). Choose **EN** in the sidebar if you want English labels.
-2. In the sidebar, select **2026** and **March**, leave the custom dates blank, then click **Refresh API data** (`刷新接口数据`). If the first request is still preparing the data, wait a moment and click again.
-3. Start with **Overview** for sales and order trends, then open **Products** to see what sold and **Waste & Stored Value** to see what was written off.
+2. In the sidebar, select **2026** and **July**, leave the custom dates blank, then click **Refresh API data** (`刷新接口数据`). If the first request is still preparing the data, wait a moment and click again.
+3. Start with **Overview** for sales and order trends, then open **Products** to see what sold. Some tabs, including write-offs, are empty in the sample.
 
-The initial view asks for the **current month**, which may not have sample data. The included snapshots cover **March, June, July, and August 2026**. For a direct check, [open the March dashboard API response](http://127.0.0.1:8600/api/dashboard?year=2026&month=3). Stop the local server with **Ctrl+C**.
+The initial view asks for the **current month**, which may not have sample data. The bundled sample contains sales for **June, July, and August 2026**; July is the most complete example. For a direct check, [open the July dashboard API response](http://127.0.0.1:8600/api/dashboard?year=2026&month=7). Stop the local server with **Ctrl+C**.
 
 ## Ask the AI assistant (optional)
 
@@ -35,7 +35,7 @@ Try asking:
 
 - “What were my best-selling products in the selected month?”
 - “Which hours were busiest, and what did the average order look like?”
-- “What drove write-offs in the selected period?”
+- “Which product categories contributed the most revenue?”
 
 The model picks which reports or analysis tools to use. Python calculates the numbers, and the assistant explains them, sometimes with a chart or table. It does not execute model-written code.
 
