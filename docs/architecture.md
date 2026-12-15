@@ -6,33 +6,7 @@ not require a microservice architecture.
 
 ## System context
 
-```text
-Browser
-  ├── GET /api/dashboard
-  └── POST /api/ai/chat (SSE)
-             │
-             ▼
-web_dashboard_server.py
-  ├── static files
-  ├── dashboard payload cache
-  ├── query validation
-  └── SSE response
-       │                 │
-       ▼                 ▼
-modules/dashboard_api   modules/ai_assistant
-       │                 │
-       ▼                 ▼
-modules/pospal_live_data  LangGraph answer/tools loop
-       │                 │
-       ├── memory cache   ├── fetch_pospal_data
-       ├── Parquet cache  └── run_analysis
-       └── POS download         │
-                                ▼
-                         modules/analysis_tools
-                                │
-                                ▼
-                         skills/*/scripts
-```
+[![Architecture overview: the shared data layer feeds the Python dashboard API and optional LangGraph assistant.](images/system_architecture.svg)](images/system_architecture.svg)
 
 Weather data comes from Open-Meteo through `modules/weather_api.py`. The main
 dashboard does not read sales data from monthly SQLite files.
@@ -62,8 +36,10 @@ dashboard does not read sales data from monthly SQLite files.
 
 Only the script files listed above are reachable from the running application.
 Other files under `skills/` are offline reference material carried over from the
-private repository and are not imported at runtime; see the README section
-"Known legacy scripts" for details.
+private repository and are not imported at runtime. The legacy profit, ROI,
+and daily-summary scripts depend on a private configuration module. The
+standalone visualization scripts also need Plotly, which is not a dashboard
+runtime dependency.
 
 ## Dashboard request path
 

@@ -1,135 +1,78 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="660" viewBox="0 0 1200 660" role="img" aria-labelledby="title desc">
-  <title id="title">AI-BI system architecture</title>
-  <desc id="desc">Browser dashboard, Python HTTP and SSE server, LangGraph tool loop, deterministic analyses, and three-tier data cache.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="536" viewBox="0 0 1000 536" role="img" aria-labelledby="title description">
+  <title id="title">AI-BI architecture: one data path, two ways to explore</title>
+  <desc id="description">Bundled sample reports or live PosPal data go through a shared cache and data layer. The Python dashboard API returns metrics to the browser. The optional LangGraph assistant starts from the current dashboard context, can run predefined Python tools against the same reports, and streams its answer back to the browser.</desc>
   <defs>
-    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto" markerUnits="strokeWidth">
-      <path d="M0,0 L0,6 L9,3 z" fill="#64748b"/>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M1 1l6 3-6 3" fill="none" stroke="#14604A" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
     </marker>
-    <filter id="shadow" x="-10%" y="-10%" width="120%" height="120%">
-      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0f172a" flood-opacity="0.08"/>
-    </filter>
     <style>
-      .title { font: 700 28px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
-      .subtitle { font: 400 14px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #475569; }
-      .group { fill: #ffffff; stroke: #dbe3ef; stroke-width: 1.5; filter: url(#shadow); }
-      .group-title { font: 700 13px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #334155; letter-spacing: .4px; }
-      .card { fill: #f8fafc; stroke: #d7e0ec; stroke-width: 1.2; rx: 10; }
-      .card-blue { fill: #eff6ff; stroke: #bfdbfe; stroke-width: 1.2; }
-      .card-purple { fill: #f5f3ff; stroke: #ddd6fe; stroke-width: 1.2; }
-      .card-green { fill: #ecfdf5; stroke: #a7f3d0; stroke-width: 1.2; }
-      .card-title { font: 700 14px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #0f172a; }
-      .body { font: 400 12px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #475569; }
-      .small { font: 400 11px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #64748b; }
-      .edge { fill: none; stroke: #64748b; stroke-width: 1.6; marker-end: url(#arrow); }
-      .loop { fill: none; stroke: #7c3aed; stroke-width: 1.6; marker-end: url(#arrow); }
-      .edge-label { font: 500 10px Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #64748b; }
+      .body {font-family: "Segoe UI", "Helvetica Neue", Arial, sans-serif;}
+      .index {font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 15px; font-weight: 700; letter-spacing: 1.4px;}
+      .headline {font-family: Georgia, "Liberation Serif", serif; font-size: 53px; letter-spacing: -1.5px;}
+      .heading {font-size: 29px; font-weight: 700; letter-spacing: -0.5px;}
+      .subhead {font-size: 21px; font-weight: 650;}
+      .small {font-size: 18px;}
+      .note {font-size: 17px;}
+      .ink {fill: #142D26;}
+      .muted {fill: #3F5E53;}
+      .green {fill: #14604A;}
+      .white {fill: #F7FFF8;}
+      .pale {fill: #BFE9C5;}
+      .link {fill: none; stroke: #14604A; stroke-width: 2; marker-end: url(#arrow);}
+      .optional {stroke-dasharray: 4 5; stroke-linecap: round;}
     </style>
   </defs>
 
-  <rect width="1200" height="660" fill="#f6f8fc"/>
-  <text class="title" x="48" y="48">AI-BI System Architecture</text>
-  <text class="subtitle" x="48" y="72">Browser dashboard, LangGraph tool loop, and the shared POS data path</text>
-  <rect x="1040" y="34" width="112" height="28" rx="14" fill="#e2e8f0"/>
-  <text class="small" x="1061" y="52">LangGraph</text>
+  <rect x="1" y="1" width="998" height="534" rx="26" fill="#F2F5EF" stroke="#BACABD" stroke-width="2"/>
 
-  <!-- Presentation -->
-  <rect class="group" x="40" y="104" width="280" height="388" rx="16"/>
-  <text class="group-title" x="64" y="132">PRESENTATION</text>
+  <g class="body">
+    <text class="index green" x="38" y="43">AI-BI / SYSTEM OVERVIEW</text>
+    <text class="index green" x="962" y="43" text-anchor="end">01 / 01</text>
+    <text class="headline ink" x="37" y="105">From store data to decisions.</text>
+    <text class="small muted" x="39" y="139">One data path, two ways to explore.</text>
+    <path d="M38 163H962" fill="none" stroke="#C7D5CB" stroke-width="2"/>
 
-  <rect class="card-blue" x="64" y="154" width="232" height="76" rx="10"/>
-  <text class="card-title" x="82" y="181">Browser Dashboard</text>
-  <text class="body" x="82" y="201">HTML / CSS / native JavaScript</text>
-  <text class="body" x="82" y="218">Tabs, tables, SVG and ECharts</text>
+    <!-- Shared data source and report cache. -->
+    <rect x="38" y="187" width="226" height="271" rx="17" fill="#153D31"/>
+    <text class="index pale" x="59" y="218">01 / DATA</text>
+    <text class="heading white" x="58" y="256">Store reports</text>
+    <text class="small white" x="59" y="298">Bundled samples</text>
+    <text class="small white" x="59" y="326">or live PosPal</text>
+    <path d="M59 352H243" fill="none" stroke="#6B9785" stroke-width="1"/>
+    <text class="small pale" x="59" y="389">Shared data layer</text>
+    <text class="note white" x="59" y="417">Memory + disk cache</text>
 
-  <rect class="card-blue" x="64" y="252" width="232" height="82" rx="10"/>
-  <text class="card-title" x="82" y="279">AI Workspace</text>
-  <text class="body" x="82" y="299">SSE client and session history</text>
-  <text class="body" x="82" y="316">Markdown and artifact renderer</text>
+    <!-- Main Python server: two paths served by one application. -->
+    <rect x="316" y="187" width="368" height="121" rx="17" fill="#FFFFFF" stroke="#A3BAAD" stroke-width="1.5"/>
+    <rect x="316" y="337" width="368" height="121" rx="17" fill="#E0EDE1" stroke="#A3BAAD" stroke-width="1.5"/>
+    <text class="index green" x="338" y="216">02 / DASHBOARD</text>
+    <text class="heading ink" x="337" y="254">Python dashboard API</text>
+    <text class="small muted" x="338" y="282">Calculates sales and product metrics</text>
 
-  <rect class="card" x="64" y="356" width="232" height="106" rx="10"/>
-  <text class="card-title" x="82" y="383">Client state</text>
-  <text class="body" x="82" y="403">Most recent 10 messages</text>
-  <text class="body" x="82" y="420">Browser persistence</text>
-  <text class="body" x="82" y="437">No server-owned session</text>
+    <text class="index green" x="338" y="366">03 / OPTIONAL AI</text>
+    <text class="heading ink" x="337" y="404">LangGraph assistant</text>
+    <text class="small muted" x="338" y="432">Uses predefined Python tools as needed</text>
 
-  <!-- Service -->
-  <rect class="group" x="360" y="104" width="304" height="388" rx="16"/>
-  <text class="group-title" x="384" y="132">HTTP AND AGGREGATION</text>
+    <!-- The dashboard context may inform chat even without a tool call. -->
+    <path class="link optional" d="M499 312v20"/>
+    <text class="note green" x="516" y="328">current view</text>
 
-  <rect class="card-green" x="384" y="154" width="256" height="88" rx="10"/>
-  <text class="card-title" x="402" y="181">web_dashboard_server.py</text>
-  <text class="body" x="402" y="201">Static files, input limits, SSE</text>
-  <text class="body" x="402" y="218">Loopback by default</text>
+    <!-- One user-facing browser, with separate dashboard and chat outputs. -->
+    <rect x="736" y="187" width="226" height="271" rx="17" fill="#FFFFFF" stroke="#A3BAAD" stroke-width="1.5"/>
+    <text class="index green" x="757" y="218">04 / BROWSER</text>
+    <text class="subhead ink" x="757" y="257">Read the charts</text>
+    <text class="small muted" x="757" y="283">Sales and products</text>
+    <path d="M757 322H941" fill="none" stroke="#C7D5CB" stroke-width="1"/>
+    <text class="subhead ink" x="757" y="386">Ask a question</text>
+    <text class="small muted" x="757" y="412">Streamed answer</text>
 
-  <rect class="card" x="384" y="262" width="256" height="70" rx="10"/>
-  <text class="card-title" x="402" y="289">Payload cache</text>
-  <text class="body" x="402" y="309">900 s TTL, bounded entries</text>
+    <path class="link" d="M267 247h44"/>
+    <path class="link optional" d="M267 398h44"/>
+    <path class="link" d="M689 247h42"/>
+    <path class="link optional" d="M689 398h42"/>
 
-  <rect class="card" x="384" y="352" width="256" height="110" rx="10"/>
-  <text class="card-title" x="402" y="379">dashboard_api.py</text>
-  <text class="body" x="402" y="399">Date filtering and KPI aggregation</text>
-  <text class="body" x="402" y="416">Profit and weather composition</text>
-  <text class="body" x="402" y="433">JSON payload</text>
-
-  <!-- Agent -->
-  <rect class="group" x="704" y="104" width="456" height="388" rx="16"/>
-  <text class="group-title" x="728" y="132">LANGGRAPH AGENT</text>
-
-  <rect class="card-purple" x="728" y="154" width="190" height="78" rx="10"/>
-  <text class="card-title" x="746" y="181">answer node</text>
-  <text class="body" x="746" y="201">System prompt + history</text>
-  <text class="body" x="746" y="218">ChatOpenAI compatible</text>
-
-  <rect class="card-purple" x="948" y="154" width="188" height="152" rx="10"/>
-  <text class="card-title" x="966" y="181">tools node</text>
-  <text class="body" x="966" y="202">fetch_pospal_data</text>
-  <text class="body" x="966" y="221">run_analysis</text>
-  <text class="small" x="966" y="245">forecast / weather / basket</text>
-  <text class="small" x="966" y="262">hourly / abc / recharge</text>
-  <text class="small" x="966" y="283">Deterministic Python only</text>
-
-  <path class="loop" d="M918 194 C936 194 936 194 948 194"/>
-  <path class="loop" d="M948 236 C932 236 930 236 918 236"/>
-  <text class="edge-label" x="924" y="187">tool call</text>
-  <text class="edge-label" x="920" y="254">result</text>
-
-  <rect class="card" x="728" y="270" width="408" height="70" rx="10"/>
-  <text class="card-title" x="746" y="296">Streaming contract</text>
-  <text class="body" x="746" y="316">status=tool, token, usage, then [DONE]</text>
-
-  <rect x="728" y="360" width="408" height="70" rx="10" fill="#ffffff" stroke="#c4b5fd" stroke-dasharray="5 4"/>
-  <text class="card-title" x="746" y="386">Optional MemorySaver</text>
-  <text class="body" x="746" y="406">Only for server-owned thread_id calls that omit history</text>
-
-  <!-- Data -->
-  <rect class="group" x="360" y="520" width="800" height="100" rx="16"/>
-  <text class="group-title" x="384" y="546">SHARED DATA LAYER</text>
-
-  <rect class="card" x="384" y="558" width="228" height="44" rx="9"/>
-  <text class="card-title" x="400" y="579">L1 memory cache</text>
-  <text class="small" x="400" y="594">process-local</text>
-
-  <rect class="card" x="632" y="558" width="228" height="44" rx="9"/>
-  <text class="card-title" x="648" y="579">L2 Parquet cache</text>
-  <text class="small" x="648" y="594">current 6 h / history 30 d</text>
-
-  <rect class="card" x="880" y="558" width="256" height="44" rx="9"/>
-  <text class="card-title" x="896" y="579">L3 prewarmed data</text>
-  <text class="small" x="896" y="594">sanitized bundled months</text>
-
-  <!-- Edges -->
-  <path class="edge" d="M296 192 L384 192"/>
-  <text class="edge-label" x="306" y="184">GET /api/dashboard</text>
-  <text class="edge-label" x="306" y="207">POST /api/ai/chat</text>
-
-  <path class="edge" d="M512 242 L512 262"/>
-  <path class="edge" d="M640 192 C676 192 690 192 728 192"/>
-
-  <path class="edge" d="M512 422 L512 558"/>
-  <text class="edge-label" x="520" y="500">monthly fetch</text>
-
-  <path class="edge" d="M1042 306 C1042 480 900 510 900 558"/>
-  <text class="edge-label" x="930" y="492">tool data</text>
-
-  <path class="edge" d="M512 332 L512 352"/>
+    <text class="small ink" x="38" y="505">The model chooses tools. Python calculates the numbers.</text>
+    <path class="link optional" d="M747 499h32"/>
+    <text class="note green" x="790" y="505">Optional AI path</text>
+  </g>
 </svg>
