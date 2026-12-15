@@ -50,6 +50,8 @@ AI requests go to the model provider you configure and may incur costs. Use the 
 
 AI-BI is a public showcase adapted from a privately deployed retail system. The browser dashboard uses a Python API; chat is orchestrated with LangGraph and a fixed set of retail analysis tools. Cached reports keep the UI responsive while data refreshes. The browser streams chat responses; the WeChat client example polls for a completed background job instead.
 
+[![Architecture overview: the same reports feed the dashboard and the optional AI assistant.](docs/images/system_architecture.svg)](docs/images/system_architecture.svg)
+
 - [Architecture and deployment options](docs/architecture.md) · [Why the system works this way](docs/decisions.md)
 - [Dashboard](docs/WEB_DASHBOARD.md) · [AI assistant](docs/agent-system.md) · [Data pipeline](docs/data-pipeline.md)
 - [WeChat integration reference](miniprogram/README.md): a client example, not a complete runnable mini program. The Vercel entry supports the dashboard, not AI chat.

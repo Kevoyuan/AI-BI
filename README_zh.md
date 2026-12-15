@@ -50,6 +50,8 @@ python web_dashboard_server.py --host 127.0.0.1 --port 8600 --no-prewarm
 
 这是从一套实际部署过的门店系统整理出的公开版本。浏览器看板由 Python API 提供数据；AI 助手用 LangGraph 调用预定义的分析工具。报表刷新时可以先返回已有缓存；浏览器能流式显示回答，微信客户端示例改为提交后台任务后轮询结果。
 
+[![架构概览：看板和可选的 AI 助手共用一套收银数据。](docs/images/system_architecture.svg)](docs/images/system_architecture.svg)
+
 - [架构与部署](docs/architecture.md) · [设计取舍](docs/decisions.md)
 - [网页看板](docs/WEB_DASHBOARD.md) · [AI 助手](docs/agent-system.md) · [数据链路](docs/data-pipeline.md)
 - [微信集成参考](miniprogram/README.md)不是完整可运行的小程序。Vercel 入口只提供看板，不包含 AI 聊天。
