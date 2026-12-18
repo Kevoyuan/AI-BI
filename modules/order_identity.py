@@ -8,6 +8,11 @@ import pandas as pd
 _MISSING_ORDER_IDS = {"", "-", "—", "nan", "none", "null", "nat"}
 
 
+def missing_order_ids(values: pd.Series) -> pd.Series:
+    text = values.astype("string").str.strip().str.lower()
+    return text.isna() | text.isin(_MISSING_ORDER_IDS)
+
+
 def scope_order_ids(frame: pd.DataFrame, namespace: str | None, *, multi_month: bool) -> pd.DataFrame:
     """Disambiguate month-local pseudonyms without changing source frames.
 
@@ -19,7 +24,7 @@ def scope_order_ids(frame: pd.DataFrame, namespace: str | None, *, multi_month: 
         return frame
 
     ids = frame["流水号"].astype("string")
-    missing = ids.str.strip().str.lower().isin(_MISSING_ORDER_IDS)
+    missing = missing_order_ids(ids)
     ids = ids.mask(missing)
     prefix = f"{namespace}:"
     # Already-scoped IDs from this bundle (or nulls) pass through unchanged.

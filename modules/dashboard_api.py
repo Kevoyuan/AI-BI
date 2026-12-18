@@ -629,7 +629,7 @@ def _selected_metric_quality(
     live: LivePospalData, sales: pd.DataFrame, loss: pd.DataFrame, orders: float,
 ) -> Dict[str, Dict[str, Any]]:
     quality = core_metric_quality(live)
-    for key, report_slice in (("loss", loss), ("revenue", sales), ("orders", sales)):
+    for key, report_slice in (("loss", loss), ("revenue", sales), ("orders", sales), ("quantity", sales)):
         if report_slice.empty and quality[key]["status"] == "available":
             # A present report with rows elsewhere does not show whether a
             # date with no rows was closed, omitted, or genuinely made no sales.
@@ -657,11 +657,15 @@ def _build_kpis(
     cards: pd.DataFrame,
     daily: pd.DataFrame,
 ) -> Dict[str, float]:
-    total_revenue = _sum(sales, "实收金额")
-    total_orders = float(sales["流水号"].nunique()) if not sales.empty and "流水号" in sales.columns else 0
+    from modules.sales_metrics import summarize_sales
+
+    totals, _ = summarize_sales(sales)
+    total_revenue = totals["revenue"] or 0.0
+    total_orders = totals["orders"] or 0
     return {
         "revenue": total_revenue,
         "orders": total_orders,
+        "quantity": totals["quantity"] or 0.0,
         "avgTicket": total_revenue / total_orders if total_orders else 0,
         "loss": _sum(loss, "报损金额"),
         "cardRecharge": _sum(cards, "充值总金额"),

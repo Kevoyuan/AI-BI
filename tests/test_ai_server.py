@@ -27,8 +27,8 @@ def live_server():
         thread.join(timeout=2)
 
 
-def _request(port, method, path, body=None, headers=None):
-    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+def _request(port, method, path, body=None, headers=None, *, timeout=5):
+    connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
     payload = None if body is None else json.dumps(body).encode("utf-8")
     request_headers = {"Connection": "close"}
     if payload is not None:
@@ -486,3 +486,76 @@ def test_sse_and_jobs_choose_sample_scope_from_the_server_snapshot(live_server, 
     assert status == 200
     assert seen[-1][0] is False and "实时门店" in seen[-1][1]
     assert seen[-1][2] == "previous-live-thread"
+
+
+@pytest.mark.parametrize("model_mode", ["scripted", "live"])
+def test_public_sample_metrics_reach_ai_through_http_and_real_graph(live_server, monkeypatch, model_mode):
+    """Use actual HTTP, snapshots and LangGraph; hosted generation is opt-in."""
+    if model_mode == "live":
+        if os.environ.get("AI_BI_LIVE_EVAL") != "1":
+            pytest.skip("Optional hosted model eval; set AI_BI_LIVE_EVAL=1")
+        key = os.environ.get("DEEPSEEK_API_KEY", "")
+        if not key or key == "test-dummy-no-network":
+            pytest.fail("Set a real DEEPSEEK_API_KEY to run the hosted sample eval")
+
+    import re
+    from decimal import Decimal
+    from pathlib import Path
+
+    import pyarrow.parquet as pq
+    from langchain_core.messages import AIMessageChunk
+    from langchain_core.runnables import RunnableLambda
+
+    from modules import ai_assistant as ai
+    from modules.dashboard_snapshots import SnapshotLedger
+
+    path = Path(srv.__file__).parent / "prewarmed_cache/pospal-months/2026-07/sales.parquet"
+    rows = pq.read_table(path, columns=["实收金额", "流水号", "销售数量"]).to_pylist()
+    oracle = {
+        "revenue": sum(Decimal(str(r["实收金额"])) for r in rows),
+        "orders": len({r["流水号"] for r in rows}),
+        "quantity": sum(Decimal(str(r["销售数量"])) for r in rows),
+    }
+    monkeypatch.setattr(srv, "DASHBOARD_SNAPSHOTS", SnapshotLedger())
+    monkeypatch.setattr(ai, "_GRAPH", None)
+    invoked = []
+
+    async def read_only_model(messages):
+        invoked.append(len(messages))
+        # Return only the evidence actually handed to the model.
+        values = {}
+        for key, label, pattern in (
+            ("revenue", "实收金额", r"¥([\d,.]+)"),
+            ("orders", "订单数", r"([\d,]+) 笔"),
+            ("quantity", "销售数量", r"([\d,.]+) 件"),
+        ):
+            match = re.search(label + "=" + pattern, messages[0].content)
+            if match:
+                values[key] = match[1].replace(",", "")
+        return AIMessageChunk(content=json.dumps(values), id="sample-metric-contract")
+
+    if model_mode == "scripted":
+        monkeypatch.setattr(ai, "_get_bound_llm", lambda: RunnableLambda(read_only_model))
+    status, raw = _request(live_server, "GET", "/api/dashboard/sample")
+    assert status == 200
+    snapshot = json.loads(raw)
+    for metric, expected in oracle.items():
+        assert Decimal(str(snapshot["kpis"][metric])) == expected
+
+    status, raw = _request(live_server, "POST", "/api/ai/chat", {
+        "snapshotId": snapshot["snapshotId"],
+        "range": "2026-07",
+        "question": ("这个月实收金额、订单数、销售数量分别是多少？只回复一个 JSON 对象，"
+                     "键名为 revenue、orders、quantity；只填数值，不含单位或千分位。"),
+    }, timeout=120 if model_mode == "live" else 5)
+    assert status == 200
+    data = [line[6:] for line in raw.decode().splitlines() if line.startswith("data: ")]
+    assert data[-1] == "[DONE]"
+    events = [json.loads(item) for item in data[:-1]]
+    assert not [item for item in events if "error" in item]
+    answer = "".join(item.get("token", "") for item in events).strip()
+    answer = re.sub(r"^```(?:json)?\s*|\s*```$", "", answer)
+    output = json.loads(answer, parse_float=Decimal)
+    assert {key: Decimal(value) for key, value in output.items()} == oracle
+    if model_mode == "scripted":
+        assert invoked

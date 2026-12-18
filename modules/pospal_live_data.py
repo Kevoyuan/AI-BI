@@ -545,6 +545,7 @@ _LOSS_REPORT = "商品报损记录.xls"
 _CORE_METRIC_REPORTS = {
     "revenue": ("sales", _SALES_REPORT, "销售时间", "实收金额", "number"),
     "orders": ("sales", _SALES_REPORT, "销售时间", "流水号", "id"),
+    "quantity": ("sales", _SALES_REPORT, "销售时间", "销售数量", "number"),
     "loss": ("loss", _LOSS_REPORT, "审核时间", "报损金额", "number"),
 }
 
@@ -565,8 +566,9 @@ def _metric_check(frame: pd.DataFrame, report: str, date_column: str, value_colu
         numeric = pd.to_numeric(frame[value_column], errors="coerce")
         bad_values = numeric.isna() | numeric.isin([float("inf"), -float("inf")])
     else:
-        text = frame[value_column].astype("string").str.strip().str.lower()
-        bad_values = text.isna() | text.isin(["", "-", "—", "nan", "none", "null", "nat"])
+        from modules.order_identity import missing_order_ids
+
+        bad_values = missing_order_ids(frame[value_column])
     invalid = bad_dates | bad_values
     if invalid.any():
         return {**evidence, "status": "invalid", "reason": "invalid_required_values",

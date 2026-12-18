@@ -125,9 +125,14 @@ def _fetch_sales_full_window(start: date, end: date) -> pd.DataFrame:
     from modules.pospal_live_data import fetch_live_pospal_data
 
     frames: List[pd.DataFrame] = []
+    invalid_metrics: dict[str, str] = {}
     months = _month_span(start, end)
     for year, month in months:
         live = fetch_live_pospal_data(year, month)
+        recorded = getattr(live, "metric_quality", {})
+        for metric in ("revenue", "orders", "quantity"):
+            if recorded.get(metric, {}).get("status") in ("missing", "invalid", "unverified"):
+                invalid_metrics[metric] = "source_report_unverified"
         sales = live.sales
         if sales is None or sales.empty:
             continue
@@ -153,13 +158,13 @@ def _fetch_sales_full_window(start: date, end: date) -> pd.DataFrame:
         ).copy()
         df["日期"] = pd.to_datetime(df.get("销售时间"), errors="coerce").dt.date
         frames.append(df[df["日期"].notna()])
-    if not frames:
+    if frames:
+        out = pd.concat(frames, ignore_index=True)
+        mask = (out["日期"] >= start) & (out["日期"] <= end)
+        result = out.loc[mask].copy()
+    else:
         result = pd.DataFrame()
-        _set_window_cache(cache_key, result)
-        return result
-    out = pd.concat(frames, ignore_index=True)
-    mask = (out["日期"] >= start) & (out["日期"] <= end)
-    result = out[mask]
+    result.attrs["sales_metric_issues"] = invalid_metrics
     _set_window_cache(cache_key, result)
     return result.copy()
 
@@ -519,24 +524,21 @@ def query_product_sales(
             barcode_mask = sales["商品条码"].astype(str).str.strip().isin(barcodes)
             matched_sales = sales[name_mask | barcode_mask].copy()
 
-    qty = (
-        pd.to_numeric(matched_sales["销售数量"], errors="coerce").fillna(0)
-        if "销售数量" in matched_sales.columns
-        else pd.Series([0])
-    )
-    revenue = (
-        pd.to_numeric(matched_sales["实收金额"], errors="coerce").fillna(0)
-        if "实收金额" in matched_sales.columns
-        else pd.Series([0.0])
-    )
-    total_quantity = int(qty.sum())
-    total_revenue = round(float(revenue.sum()), 2)
-    order_count = (
-        int(matched_sales["流水号"].nunique())
-        if "流水号" in matched_sales.columns
-        else len(matched_sales)
-    )
-    avg_price = round(total_revenue / total_quantity, 2) if total_quantity else 0.0
+    from modules.sales_metrics import summarize_sales
+
+    source_issues = sales.attrs.get("sales_metric_issues", {})
+
+    def verified_totals(frame):
+        values, issues = summarize_sales(frame)
+        for key in source_issues:
+            values[key] = None
+        return values, {**issues, **source_issues}
+
+    totals, metric_quality = verified_totals(matched_sales)
+    total_quantity = totals["quantity"]
+    total_revenue = totals["revenue"]
+    order_count = totals["orders"]
+    avg_price = round(total_revenue / total_quantity, 2) if total_quantity and total_revenue is not None else None
     total_profit = None
     if "利润" in matched_sales.columns:
         profits = pd.to_numeric(matched_sales["利润"], errors="coerce").fillna(0)
@@ -563,22 +565,20 @@ def query_product_sales(
             group_name, group_barcode = key
         else:
             group_name, group_barcode = key, "无条码"
-        group_qty = int(pd.to_numeric(group.get("销售数量", 0), errors="coerce").fillna(0).sum())
-        group_revenue = round(float(pd.to_numeric(group.get("实收金额", 0), errors="coerce").fillna(0).sum()), 2)
-        group_orders = int(group["流水号"].nunique()) if "流水号" in group.columns else len(group)
+        group_totals, _ = verified_totals(group)
         dates = pd.to_datetime(group["日期"], errors="coerce").dropna().dt.date
         name_breakdown.append(
             {
                 "name": str(group_name).strip(),
                 "barcode": str(group_barcode).strip(),
-                "quantity": group_qty,
-                "revenue": group_revenue,
-                "orders": group_orders,
+                "quantity": group_totals["quantity"],
+                "revenue": group_totals["revenue"],
+                "orders": group_totals["orders"],
                 "first_sold": str(dates.min()) if not dates.empty else "",
                 "last_sold": str(dates.max()) if not dates.empty else "",
             }
         )
-    name_breakdown.sort(key=lambda item: item["quantity"], reverse=True)
+    name_breakdown.sort(key=lambda item: (item["quantity"] is not None, item["quantity"] or 0), reverse=True)
 
     unique_names = list(matched_sales["_clean_name"].unique())
     has_name_alias = len(unique_names) > 1
@@ -588,11 +588,12 @@ def query_product_sales(
     for month, group in matched_sales.groupby("_month"):
         if pd.isna(month):
             continue
+        group_totals, _ = verified_totals(group)
         monthly_breakdown.append(
             {
                 "month": str(month),
-                "quantity": int(pd.to_numeric(group.get("销售数量", 0), errors="coerce").fillna(0).sum()),
-                "revenue": round(float(pd.to_numeric(group.get("实收金额", 0), errors="coerce").fillna(0).sum()), 2),
+                "quantity": group_totals["quantity"],
+                "revenue": group_totals["revenue"],
                 "days_sold": int(group["日期"].nunique()),
                 "names": list(group["_clean_name"].unique()),
             }
@@ -639,6 +640,7 @@ def query_product_sales(
         "total_revenue": total_revenue,
         "order_count": order_count,
         "avg_price": avg_price,
+        "metric_quality": metric_quality,
         "total_profit": total_profit,
         "has_name_alias": has_name_alias,
         "alias_note": (
