@@ -162,6 +162,9 @@ except Exception as exc:  # pragma: no cover - import guard
     raise
 
 
+from modules.ai_calendar import DateSpecError, date_spec_error, parse_date_query
+
+
 SYSTEM_TEMPLATE = """你是一家示范城市示范区面包店的经营分析助手。
 下面是你当前正在查看的看板数据快照。请用简洁、可执行的中文回答店主的问题：
 - 解释指标含义与变化
@@ -449,78 +452,7 @@ def _build_system_prompt(context: str) -> str:
 
 
 def _parse_date_spec(spec: Any) -> Any:
-    from modules.dashboard_api import DashboardQuery
-
-    if isinstance(spec, DashboardQuery):
-        return spec
-    if isinstance(spec, str):
-        value = spec.strip()
-        if value in ("today", "yesterday", "week", "month"):
-            return DashboardQuery.from_preset(value)
-        match = re.match(r"^(\d{4})[-/年](\d{1,2})月?$", value)
-        if match:
-            return DashboardQuery(year=int(match.group(1)), month=int(match.group(2)))
-        match = re.match(r"^(\d{1,2})月$", value)
-        if match:
-            today = date.today()
-            return DashboardQuery(year=today.year, month=int(match.group(1)))
-        match = re.match(
-            r"^(\d{4})[-/年](\d{1,2})月?\s*(?:[~至到,]|to)\s*(\d{4})[-/年](\d{1,2})月?$",
-            value,
-        )
-        if match:
-            y1, m1, y2, m2 = map(int, match.groups())
-            start = date(y1, m1, 1)
-            end = date(y2, m2, 28)
-            while end.month == m2:
-                end = end.fromordinal(end.toordinal() + 1)
-            end = end.fromordinal(end.toordinal() - 1)
-            if start > end:
-                start, end = end, start
-            return DashboardQuery(
-                year=start.year,
-                month=start.month,
-                date_from=start.isoformat(),
-                date_to=end.isoformat(),
-            )
-        match = re.match(
-            r"^(\d{4}-\d{2}-\d{2})\s*(?:[~至到,]|to)\s*(\d{4}-\d{2}-\d{2})$",
-            value,
-        )
-        if match:
-            start_text, end_text = match.group(1), match.group(2)
-            start, end = date.fromisoformat(start_text), date.fromisoformat(end_text)
-            if start > end:
-                start, end = end, start
-            return DashboardQuery(
-                year=start.year,
-                month=start.month,
-                date_from=start.isoformat(),
-                date_to=end.isoformat(),
-            )
-        match = re.match(r"^(\d{4}-\d{2}-\d{2})$", value)
-        if match:
-            d = date.fromisoformat(match.group(1))
-            return DashboardQuery(year=d.year, month=d.month, date_from=d.isoformat(), date_to=d.isoformat())
-        return DashboardQuery.current()
-
-    if isinstance(spec, dict):
-        if "preset" in spec:
-            return DashboardQuery.from_preset(str(spec["preset"]))
-        if "year" in spec and "month" in spec:
-            return DashboardQuery(year=int(spec["year"]), month=int(spec["month"]))
-        if spec.get("date_from") and spec.get("date_to"):
-            start = date.fromisoformat(str(spec["date_from"]))
-            end = date.fromisoformat(str(spec["date_to"]))
-            if start > end:
-                start, end = end, start
-            return DashboardQuery(
-                year=start.year,
-                month=start.month,
-                date_from=start.isoformat(),
-                date_to=end.isoformat(),
-            )
-    return DashboardQuery.current()
+    return parse_date_query(spec)
 
 
 @tool
@@ -534,7 +466,10 @@ def fetch_pospal_data(
     from modules.dashboard_api import get_dashboard_payload
     from modules.pospal_live_data import archive_month
 
-    query = _parse_date_spec(date_spec)
+    try:
+        query = _parse_date_spec(date_spec)
+    except DateSpecError as exc:
+        return date_spec_error("fetch_pospal_data", exc)
     # allow_stale keeps this inside the WeChat gateway budget: an expired local
     # copy is returned immediately instead of blocking on a PosPal download.
     payload = get_dashboard_payload(
@@ -651,6 +586,8 @@ def run_analysis(
         if analysis == "abc":
             return run_product_abc(date_spec)
         return run_recharge_health(date_spec)
+    except DateSpecError as exc:
+        return {"analysis": analysis, **date_spec_error("run_analysis", exc)}
     except Exception as exc:
         logger.warning("分析工具 %s 执行异常: %s", analysis, exc)
         return {"analysis": analysis, "error": f"分析执行异常: {exc}"}
@@ -680,6 +617,8 @@ def query_product_sales(
         from modules.analysis_tools import query_product_sales as _query_sales
 
         return _query_sales(product_name, date_spec=date_spec, by_barcode=by_barcode)
+    except DateSpecError as exc:
+        return {"found": False, **date_spec_error("query_product_sales", exc)}
     except Exception as exc:
         logger.warning("单品查询工具 query_product_sales 执行异常: %s", exc)
         return {"found": False, "error": f"单品查询异常: {exc}"}

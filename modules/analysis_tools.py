@@ -8,12 +8,13 @@ here in the adapter — the legacy scripts stay untouched.
 from __future__ import annotations
 
 import logging
-import re
 import time
 from datetime import date, timedelta
 from typing import Any, Dict, List, Tuple
 
 import pandas as pd
+
+from modules.ai_calendar import month_end, parse_date_query
 
 logger = logging.getLogger(__name__)
 
@@ -24,102 +25,18 @@ MAX_WINDOW_DAYS = 90
 # Window resolution (same date_spec contract as fetch_pospal_data)
 # --------------------------------------------------------------------------- #
 def resolve_window(date_spec: Any, default_days: int = 30) -> Tuple[date, date]:
-    """Return ``(start, end)`` from a date_spec string, dict, or DashboardQuery."""
-    from modules.dashboard_api import DashboardQuery
+    """Resolve explicit dates or the analysis tool's intentional rolling default."""
+    from modules.pospal_live_data import store_today
 
-    today = date.today()
+    today = store_today()
+    if date_spec is None:
+        return today - timedelta(days=min(default_days, MAX_WINDOW_DAYS)), today
 
-    if isinstance(date_spec, DashboardQuery):
-        if date_spec.date_from and date_spec.date_to:
-            start = date.fromisoformat(date_spec.date_from)
-            end = date.fromisoformat(date_spec.date_to)
-        else:
-            y, m = date_spec.year, date_spec.month
-            start = date(y, m, 1)
-            end = _month_end(y, m)
-        return (end, start) if start > end else (start, end)
-
-    if isinstance(date_spec, str):
-        s = date_spec.strip()
-        if s == "today":
-            return today, today
-        if s == "yesterday":
-            y = today - timedelta(days=1)
-            return y, y
-        if s == "week":
-            start = today - timedelta(days=today.weekday())
-            return start, start + timedelta(days=6)
-        if s == "month":
-            return today.replace(day=1), today
-
-        m = re.match(r"^(\d{4})[-/年](\d{1,2})月?$", s)
-        if m:
-            y, mo = int(m.group(1)), int(m.group(2))
-            return date(y, mo, 1), _month_end(y, mo)
-
-        m = re.match(r"^(\d{1,2})月$", s)
-        if m:
-            mo = int(m.group(1))
-            return date(today.year, mo, 1), _month_end(today.year, mo)
-
-        m = re.match(
-            r"^(\d{4})[-/年](\d{1,2})月?\s*(?:[~至到,]|to)\s*(\d{4})[-/年](\d{1,2})月?$",
-            s,
-        )
-        if m:
-            y1, m1, y2, m2 = map(int, m.groups())
-            start, end = date(y1, m1, 1), _month_end(y2, m2)
-            return (end, start) if start > end else (start, end)
-
-        m = re.match(
-            r"^(\d{4}-\d{2}-\d{2})\s*(?:[~至到,]|to)\s*(\d{4}-\d{2}-\d{2})$",
-            s,
-        )
-        if m:
-            start, end = date.fromisoformat(m.group(1)), date.fromisoformat(m.group(2))
-            return (end, start) if start > end else (start, end)
-
-        m = re.match(r"^(\d{4}-\d{2}-\d{2})$", s)
-        if m:
-            d = date.fromisoformat(m.group(1))
-            return d, d
-
-    if isinstance(date_spec, dict) and "preset" in date_spec:
-        preset = str(date_spec["preset"])
-        if preset == "today":
-            return today, today
-        if preset == "yesterday":
-            y = today - timedelta(days=1)
-            return y, y
-        if preset == "week":
-            start = today - timedelta(days=today.weekday())
-            return start, start + timedelta(days=6)
-        return today.replace(day=1), today
-
-    if isinstance(date_spec, dict) and "year" in date_spec and "month" in date_spec:
-        y, m = int(date_spec["year"]), int(date_spec["month"])
-        return date(y, m, 1), _month_end(y, m)
-
-    if isinstance(date_spec, dict) and (
-        date_spec.get("date_from") or date_spec.get("date_to")
-    ):
-        df, dt = date_spec.get("date_from"), date_spec.get("date_to")
-        start = date.fromisoformat(df) if df else today
-        end = date.fromisoformat(dt) if dt else today
-        return (end, start) if start > end else (start, end)
-
-    start = today - timedelta(days=default_days)
-    if (today - start).days > MAX_WINDOW_DAYS:
-        start = today - timedelta(days=MAX_WINDOW_DAYS)
-    return start, today
-
-
-def _month_end(year: int, month: int) -> date:
-    end = date(year, month, 28)
-    while end.month == month:
-        end += timedelta(days=1)
-    return end - timedelta(days=1)
-
+    query = parse_date_query(date_spec, today=today)
+    if query.date_from is not None and query.date_to is not None:
+        return date.fromisoformat(query.date_from), date.fromisoformat(query.date_to)
+    start = date(query.year, query.month, 1)
+    return start, month_end(start)
 
 
 def _month_span(start: date, end: date) -> List[Tuple[int, int]]:
@@ -204,10 +121,12 @@ def _fetch_sales_full_window(start: date, end: date) -> pd.DataFrame:
     if cached is not None:
         return cached
 
+    from modules.order_identity import scope_order_ids
     from modules.pospal_live_data import fetch_live_pospal_data
 
     frames: List[pd.DataFrame] = []
-    for year, month in _month_span(start, end):
+    months = _month_span(start, end)
+    for year, month in months:
         live = fetch_live_pospal_data(year, month)
         sales = live.sales
         if sales is None or sales.empty:
@@ -229,7 +148,9 @@ def _fetch_sales_full_window(start: date, end: date) -> pd.DataFrame:
             ]
             if c in sales.columns
         ]
-        df = sales[cols].copy()
+        df = scope_order_ids(
+            sales[cols], live.order_namespace, multi_month=len(months) > 1
+        ).copy()
         df["日期"] = pd.to_datetime(df.get("销售时间"), errors="coerce").dt.date
         frames.append(df[df["日期"].notna()])
     if not frames:

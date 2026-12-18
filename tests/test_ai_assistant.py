@@ -391,7 +391,7 @@ def test_run_analysis_dispatch(monkeypatch):
     )
     assert called["kind"] == "forecast" and called["h"] == "tomorrow"
 
-    ai.run_analysis.invoke({"analysis": "weather", "date_spec": {}})
+    ai.run_analysis.invoke({"analysis": "weather"})
     assert called["kind"] == "weather"
 
     with pytest.raises(ValueError):
@@ -404,9 +404,11 @@ def test_resolve_window_formats():
     import modules.analysis_tools as at
     from modules.dashboard_api import DashboardQuery
 
-    # 1. 字符串预设
+    # 1. 字符串预设按门店时区
+    from modules.pospal_live_data import store_today
+
     s, e = at.resolve_window("today")
-    assert s == e == date.today()
+    assert s == e == store_today()
 
     # 2. 字符串具体日期
     s, e = at.resolve_window("2026-08-22")
