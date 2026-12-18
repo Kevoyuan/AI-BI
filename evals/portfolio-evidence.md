@@ -37,7 +37,7 @@ generalizes to other stores, or how much time or money it saves.
 
 The experiment ran on main commit
 [`d8c221c`](https://github.com/Kevoyuan/AI-BI/commit/d8c221c51dfb98dd034205fcbd427bb7487f6c3e)
-plus an experimental, **unmerged** patch that unifies the sales metrics and
-adds store-wide net quantity to the assistant context. This is not a score
-for stock main or the hosted DeepSeek integration. The questions were
+plus the shared sales metrics implementation in [sales_metrics.py](../modules/sales_metrics.py),
+which adds store-wide net quantity to the assistant context. This is not a
+score for the unpatched historical commit or the hosted DeepSeek integration. The questions were
 hand-authored for one public month; no held-out month was evaluated.

@@ -298,6 +298,7 @@ def _format_core_kpis(payload: Dict[str, Any]) -> str:
     items = [
         ("revenue", "实收金额", kpis.get("revenue"), "money"),
         ("orders", "订单数", kpis.get("orders"), "count"),
+        ("quantity", "销售数量", kpis.get("quantity"), "quantity"),
         ("avgTicket", "客单价", kpis.get("avgTicket", kpis.get("ticket")), "money"),
         ("loss", "报损金额", kpis.get("loss"), "money"),
         (None, "储值卡消费", kpis.get("cardConsume"), "money"),
@@ -317,7 +318,8 @@ def _format_core_kpis(payload: Dict[str, Any]) -> str:
             continue
         value = _finite_kpi(raw)
         if value is not None:
-            values.append(f"{label}={formats[unit].format(value)}")
+            formatted = f"{value:,.12f}".rstrip("0").rstrip(".") + " 件" if unit == "quantity" else formats[unit].format(value)
+            values.append(f"{label}={formatted}")
     return "，".join(values)
 
 

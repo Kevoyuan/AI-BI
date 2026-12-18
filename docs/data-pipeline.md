@@ -7,12 +7,27 @@ parameters and standalone demo generation.
 ## Core metric contract
 
 The dashboard publishes `kpis` and `metricQuality` together for net sales,
-orders, average order value, and recorded write-offs. A missing or unreadable
+orders, signed item quantity, average order value, and recorded write-offs. A missing or unreadable
 report, invalid input, or unverified absence yields `null`, not zero. A
 well-formed, empty report can yield zero; a zero-count period has no average
 order value. Older cached reports without quality evidence are not treated as
 verified empty. Signed refunds are included in net sales; orders count
 distinct source transaction IDs, including separately identified refunds.
+The dashboard totals and assistant product lookup share the same reducers for
+net sales, receipts and signed item quantity. Quantity keeps fractional units.
+If a receipt ID is missing, the product tool reports orders as unavailable
+instead of counting sales lines.
+
+The offline HTTP contract test independently reads the versioned July Parquet
+and checks the dashboard response and a real LangGraph SSE turn with a scripted
+model. It tests evidence transport, not hosted model accuracy. To also
+measure an actual provider response on **bundled public sample data only**,
+configure `DEEPSEEK_API_KEY` and explicitly opt in (this makes a billed call):
+
+```bash
+AI_BI_LIVE_EVAL=1 python -m pytest -q tests/test_ai_server.py -k 'public_sample_metrics and live'
+```
+
 
 The privacy filter assigns order labels per monthly bundle. Multi-month
 reads qualify those labels by bundle before aggregation and use the same

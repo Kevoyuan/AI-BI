@@ -49,7 +49,7 @@ Use `py -3.11 -m venv .venv` and `.\.venv\Scripts\Activate.ps1` for the two envi
 | Same model, raw dashboard snapshot JSON | 20/20 correct · 8/8 correctly declined |
 | Same model, AI-BI's generated evidence summary | 20/20 correct · 8/8 correctly declined |
 
-The exploratory model comparison used **GPT-6.2 Astra High** and the **July sample**. It shows that the summary preserved the evidence needed to answer the questions. It **did not outperform raw snapshot JSON** on this set. This experiment used an unmerged metrics patch on top of the referenced main commit; it is **not** an end-to-end DeepSeek score or a claim about accuracy on other stores. [See the method and per-question results](evals/portfolio-evidence.md).
+The exploratory model comparison used **GPT-6.2 Astra High** and the **July sample**. It shows that the summary preserved the evidence needed to answer the questions. It **did not outperform raw snapshot JSON** on this set. This experiment used the shared-metrics implementation on top of the referenced historical commit; it is **not** an end-to-end DeepSeek score or a claim about accuracy on other stores. [See the method and per-question results](evals/portfolio-evidence.md).
 
 ## How it works
 
