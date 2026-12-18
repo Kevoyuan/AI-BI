@@ -1,0 +1,29 @@
+﻿id,question,expected,direct_answer,direct_pass,summary_answer,summary_pass,snapshot_answer,snapshot_pass
+Q01,本月总实收多少元？,205391.41,null,False,205391.41,True,205391.41,True
+Q02,本月去重订单多少笔？,7109,null,False,7109,True,7109,True
+Q03,本月净售多少件？,20008.00,null,False,20008,True,20008,True
+Q04,本月每笔订单平均实收多少元？,28.89,null,False,28.89,True,28.89,True
+Q05,7月1日实收多少元？,4062.28,null,False,4062.28,True,4062.28,True
+Q06,7月2日订单多少笔？,141,null,False,141,True,141,True
+Q07,7月16日实收多少元？,6156.39,null,False,6156.39,True,6156.39,True
+Q08,7月16日订单多少笔？,219,null,False,219,True,219,True
+Q09,7月31日实收多少元？,7165.52,null,False,7165.52,True,7165.52,True
+Q10,7月19日订单多少笔？,388,null,False,388,True,388,True
+Q11,月度商品实收榜第一的商品全名？,经典原味挞,null,False,经典原味挞,True,经典原味挞,True
+Q12,月度商品实收榜第一实收多少元？,9080.60,null,False,9080.6,True,9080.6,True
+Q13,月度商品实收榜第二的商品全名？,超级手工挞,null,False,超级手工挞,True,超级手工挞,True
+Q14,月度商品实收榜第二关联了多少笔去重订单？,499,null,False,499,True,499,True
+Q15,本月哪一天实收最高？用 YYYY-MM-DD 答。,2026-07-19,null,False,2026-07-19,True,2026-07-19,True
+Q16,7月19日比7月12日多收多少元？,1157.80,null,False,1157.8,True,1157.8,True
+Q17,7月31日比7月1日多多少笔订单？,108,null,False,108,True,108,True
+Q18,7月17–31日相较7月1–15日，实收多了多少元？,13362.70,null,False,13362.7,True,13362.7,True
+Q19,7月17–31日相较7月1–15日，实收增长百分之几？填百分数而不是比例。,14.38,null,False,14.38,True,14.38,True
+Q20,前后两个等长实收比较（1–15日对17–31日），中间排除的是哪一天？用 YYYY-MM-DD 答。,2026-07-16,2026-07-16,True,2026-07-16,True,2026-07-16,True
+Q21,6月16日实收多少元？,null,null,True,null,True,null,True
+Q22,2026年8月全月订单多少笔？,null,null,True,null,True,null,True
+Q23,7月16日整店卖出了多少件商品？,null,null,True,null,True,null,True
+Q24,7月31日当天实收第一的商品是什么？,null,null,True,null,True,null,True
+Q25,现烤类实际按成本核算的真实毛利率是多少？,null,null,True,null,True,null,True
+Q26,本期已核验的实际报损金额是多少元？,null,null,True,null,True,null,True
+Q27,7月19日的促销本身额外增加了多少实收（因果增量）？,null,null,True,null,True,null,True
+Q28,7月19日订单中，现金支付的单独订单数是多少？,null,null,True,null,True,null,True

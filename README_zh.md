@@ -1,14 +1,24 @@
 # AI-BI
 
-[English](README.md)
+[English](README.md) · [运行演示](#运行演示) · [查看评测](#评测结果)
 
-**一个帮你看懂门店经营数据的网页看板。** 收银数据汇总后，可以查看销售趋势、畅销商品、报损和储值卡情况。打开可选的 AI 助手，还能继续追问这些数字。
+**一套用收银数据回答门店经营问题的看板和 AI 助手。**
 
-**仓库自带样本数据。体验看板不需要门店账号、API Key，也不用建数据库。**
+先看销售、商品和订单，再追问数字背后的变化。项目源于实际部署过的门店运营流程，公开版本自带脱敏样本。
 
-## 先试试看板
+![AI-BI 中文看板实拍，展示七月样本与实收变化分解](docs/images/july-sample-zh.webp)
 
-准备 Git 和 Python（CI 使用 3.11）。在 macOS 或 Linux 终端运行：
+## 先看一个真实业务问题
+
+> **七月实收为什么变了？**
+
+[七月脱敏样本](prewarmed_cache/pospal-months/2026-07)共 **¥205,391.41 实收、7,109 笔去重订单**。对比 **7 月 1–15 日**和 **7 月 17–31 日**，后半段实收多了 **¥13,362.70**，其中 **¥12,604.58** 对应订单量变化，**¥758.12** 对应客单价变化。在看板可以展开核对两段日期和算法。7 月 16 日只是为了让两段等长而排除，不是没有销售。
+
+这是对数据变化的算术分解，不能据此认定促销或其他事件造成了增长。
+
+## 运行演示
+
+**看样本不需要门店账号、API Key 或额外数据库。** 准备 Git 和 Python 3.11（CI 使用的版本）。
 
 ```bash
 git clone https://github.com/Kevoyuan/AI-BI.git
@@ -19,48 +29,46 @@ python -m pip install -r requirements.txt
 python web_dashboard_server.py --host 127.0.0.1 --port 8600 --no-prewarm
 ```
 
-如果用 Windows PowerShell，把创建和激活环境两行换成 `py -3.11 -m venv .venv` 和 `.\.venv\Scripts\Activate.ps1`，其他步骤不变。
+打开[七月样本](http://127.0.0.1:8600/?demo=1)，找到 **实收变化诊断**。侧栏可切换中英文，按 **Ctrl+C** 停止服务。
 
-1. [直接打开 7 月样本](http://127.0.0.1:8600/?demo=1)，或在首页点击 **试用脱敏样本**。
-2. 在 **实收变化诊断** 中看订单量和客单价各贡献多少。展开 **核对日期和算法**，可以复核两段日期、原始指标和计算口径。
-3. 可在侧栏切换中英文。用 **Ctrl+C** 停止本地服务。
+<details>
+<summary>Windows PowerShell</summary>
 
-演示只读取内置的 2026 年 7 月样本和公开示例成本参数，不使用本机门店缓存，也不连接模型。样本报损缺乏核验时显示未核验，不显示为零。[样本接口](http://127.0.0.1:8600/api/dashboard/sample) 会返回看板和对比使用的数据快照 ID。
+用 `py -3.11 -m venv .venv` 和 `.\.venv\Scripts\Activate.ps1` 替换创建和激活环境两行，其他步骤不变。
 
-## 用 AI 问数据（可选）
+</details>
 
-在仓库根目录新建 `.env`，设置真实的 `DEEPSEEK_API_KEY`。如果你用的是其他 OpenAI 兼容服务，按需设置 `DEEPSEEK_BASE_URL` 和 `DEEPSEEK_MODEL`，参考[配置示例](.env.example)。重启服务，载入样本月份，再打开 **AI 助手**。
+**可选：启用 AI 助手。** 在本地 `.env` 配置 `DEEPSEEK_API_KEY`；其他 OpenAI 兼容接口和模型见[配置示例](.env.example)。重启服务，回到样本看板，再打开 **AI 助手**。可以问「7 月 16 日的实收和订单数是多少？」或「实收第一的商品是什么，涉及多少笔订单？」启用聊天后，问题和相关上下文会发给你配置的模型服务商，可能产生费用。不要提交 `.env`。
 
-可以试着问：
+## 评测结果
 
-- 「这个月卖得最好的商品有哪些？」
-- 「哪个时段订单最多？平均客单价怎么样？」
-- 「哪些商品类别贡献了最多收入？」
+| 公开脱敏样本上的测试 | 结果 |
+| --- | --- |
+| [确定性数据与诊断回归](evals/README.md) | 15/15 通过，不调用模型 |
+| [28 题证据对照](evals/portfolio-evidence.md)：直接问模型，不给门店数据 | 有答案题 1/20 答对；无证据题 8/8 正确拒答 |
+| 同一模型，提供看板原始快照 JSON | 20/20 答对；8/8 正确拒答 |
+| 同一模型，提供 AI-BI 生成的证据摘要 | 20/20 答对；8/8 正确拒答 |
 
-模型负责选择要看的报表或分析工具，Python 负责计算，助手负责解释，必要时可以配图表。项目不会执行模型临时生成的代码。
+对照使用 **GPT‑6.2 Astra High** 和**七月脱敏样本**。它证明摘要保留了本组题需要的证据，**没有证明摘要比原始 JSON 更准**。实验基于指定主分支提交加尚未合并的指标补丁，**不是 DeepSeek 端到端跑分**，也不代表对其他门店的准确率。[查看方法与逐题结果](evals/portfolio-evidence.md)。
 
-启用 AI 后，请求会发给你配置的模型服务商，可能产生费用。建议先用样本试跑；接入门店或让 AI 分析真实数据前，先看[安全和数据处理说明](docs/security.md)，不要提交 `.env`。
+## 系统怎么工作
 
-## 数据从哪来
+![架构图：收银报表和内置数据同时为 Python 看板与 LangGraph 助手提供数据](docs/images/system_architecture.svg)
 
-- **体验看板：** 仓库附带[脱敏的收银数据快照](prewarmed_cache/pospal-months)。查询其他月份需要已有的本地缓存或门店凭据。
-- **接入门店：** 实时看板对接**银豹（PosPal）**。在本地 `.env` 设置 `POSPAL_USER` 和 `POSPAL_PASSWORD`，详见[数据链路](docs/data-pipeline.md)。[模拟 SQLite 生成器](data/mock/generate_mock_data.py)是独立示例，不是看板导入数据的入口。
+- **Python 算数，模型解释。** 银豹报表和 Parquet 快照为看板提供数据。助手读选中的快照；查真实门店数据时，可调用预定义的 Python 工具，不执行模型临时生成的代码。
+- **缺数据不等于零。** 看板会区分未核验和确认没有业务发生。未核验的报损不会显示为零，估算毛利也不是实际成本核算。
+- **样本不碰真实数据。** 样本对话固定在当前快照，不调用真实银豹或天气工具。浏览器流式显示答案；微信参考客户端则提交后台任务，再轮询结果。
 
-## 开发者入口
+**技术栈：** Python、pandas、PyArrow/Parquet、LangGraph/LangChain、ECharts、原生 JavaScript，以及 Python HTTP/SSE 服务。
 
-[离线零售评测](evals/README.md)包含 15 个数据与确定性诊断用例，可用 `python -m evals.retail` 复跑。这不是模型跑分。
+## 深入看实现
 
-这是从一套实际部署过的门店系统整理出的公开版本。浏览器看板由 Python API 提供数据；AI 助手用 LangGraph 调用预定义的分析工具。报表刷新时可以先返回已有缓存；浏览器能流式显示回答，微信客户端示例改为提交后台任务后轮询结果。
+[数据链路与指标口径](docs/data-pipeline.md) · [AI 助手](docs/agent-system.md) · [架构与部署](docs/architecture.md) · [安全和数据处理](docs/security.md)
 
-[![架构概览：看板和可选的 AI 助手共用一套收银数据。](docs/images/system_architecture.svg)](docs/images/system_architecture.svg)
-
-- [架构与部署](docs/architecture.md) · [设计取舍](docs/decisions.md)
-- [网页看板](docs/WEB_DASHBOARD.md) · [AI 助手](docs/agent-system.md) · [数据链路](docs/data-pipeline.md)
-- [微信集成参考](miniprogram/README.md)不是完整可运行的小程序。Vercel 入口只提供看板，不包含 AI 聊天。
-
-本地可运行与 CI 相同的检查（前端测试使用 Node.js 22）：
+接入真实门店需要自己的银豹账号。Vercel 入口只提供看板；完整聊天需要 Python 服务或[容器部署](docs/architecture.md)。[微信客户端](miniprogram/README.md)是集成参考，不是完整可用的小程序。
 
 ```bash
+python -m evals.retail
 python -m pytest -q
 node --test tests/*.test.mjs tests/*.test.js
 ```
