@@ -435,3 +435,54 @@ def test_ai_chat_json_keeps_actionable_error(live_server, monkeypatch):
     snapshot = _poll_job(live_server, job_id)
     assert snapshot["status"] == "error"
     assert "拆成更具体的小问题" in snapshot["error"]
+
+
+def test_sse_and_jobs_choose_sample_scope_from_the_server_snapshot(live_server, monkeypatch):
+    import modules.ai_assistant as ai
+    from modules.dashboard_snapshots import SnapshotLedger
+
+    seen = []
+
+    async def fake_stream(question, context, history, thread_id=None, *, sample_only=False):
+        seen.append((sample_only, context, thread_id))
+        yield {"token": "回答"}
+
+    ledger = SnapshotLedger()
+    monkeypatch.setattr(srv, "DASHBOARD_SNAPSHOTS", ledger)
+    monkeypatch.setattr(ai, "stream_answer", fake_stream)
+    sample_id = ledger.remember({
+        "meta": {"range": "2026-07", "sourceKind": "bundled_sample", "source": "脱敏样本"},
+        "kpis": {"revenue": 15},
+    })
+    live_id = ledger.remember({
+        "meta": {"range": "2026-07", "sourceKind": "pospal", "source": "实时门店"},
+        "kpis": {"revenue": 25},
+    })
+    sample_request = {
+        "question": "查六月的实收",
+        "snapshotId": sample_id,
+        "range": "2026-07",
+        "sample_only": False,
+        "thread_id": "previous-live-thread",
+        "payload": {"meta": {"sourceKind": "pospal", "range": "2026-06"}, "kpis": {"revenue": 999}},
+    }
+    status, _ = _request(live_server, "POST", "/api/ai/chat", sample_request)
+    assert status == 200
+    status, body = _request(live_server, "POST", "/api/ai/chat-json", sample_request)
+    assert status == 202
+    job = _poll_job(live_server, json.loads(body)["jobId"])
+    assert job["status"] == "done"
+    assert [flag for flag, _, _ in seen] == [True, True]
+    assert all("脱敏样本" in ctx and "999" not in ctx for _, ctx, _ in seen)
+    assert all(thread is None for _, _, thread in seen)
+
+    wrong_range_request = {**sample_request, "range": "2026-06"}
+    status, body = _request(live_server, "POST", "/api/ai/chat", wrong_range_request)
+    assert status == 409 and json.loads(body)["code"] == "snapshot_expired"
+    assert len(seen) == 2
+
+    live_request = {**sample_request, "snapshotId": live_id, "sample_only": True}
+    status, _ = _request(live_server, "POST", "/api/ai/chat", live_request)
+    assert status == 200
+    assert seen[-1][0] is False and "实时门店" in seen[-1][1]
+    assert seen[-1][2] == "previous-live-thread"

@@ -13,8 +13,8 @@ import math
 import os
 import re
 import threading
-from datetime import date, datetime, timezone
-from typing import Annotated, Any, AsyncGenerator, Dict, List, Sequence, Tuple, TypedDict
+from datetime import date, datetime, timedelta, timezone
+from typing import Annotated, Any, AsyncGenerator, Dict, List, NotRequired, Sequence, Tuple, TypedDict
 from zoneinfo import ZoneInfo
 
 logger = logging.getLogger("ai_assistant")
@@ -149,6 +149,7 @@ try:
         BaseMessage,
         HumanMessage,
         SystemMessage,
+        ToolMessage,
     )
     from langchain_core.tools import StructuredTool, tool
     from langchain_openai import ChatOpenAI
@@ -240,6 +241,7 @@ class AIState(TypedDict):
     messages: Annotated[Sequence[BaseMessage], add_messages]
     context: str
     question: str
+    sample_only: NotRequired[bool]
 
 
 def _fmt_money(value: Any) -> str:
@@ -252,13 +254,6 @@ def _fmt_money(value: Any) -> str:
             return f"¥{value:,.0f}"
         return f"{value:g}"
     return str(value)
-
-
-def _fmt_pct(value: Any) -> str:
-    try:
-        return f"{float(value) * 100:.1f}%"
-    except (TypeError, ValueError):
-        return "—"
 
 
 def _finite_kpi(value: Any) -> float | None:
@@ -334,6 +329,107 @@ def clear_context_cache() -> None:
     _CONTEXT_CACHE.clear()
 
 
+def _summary_rows(value: Any):
+    if isinstance(value, (list, tuple)):
+        yield from (row for row in value if isinstance(row, dict))
+
+
+def _summary_label(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    label = " ".join(value.split())
+    return label if label.lower() not in ("", "none", "null", "nan", "nat", "<na>") else None
+
+
+def _summary_number(row: Dict[str, Any], field: str, alias: str) -> float | None:
+    # Preserve real zeros and do not replace a declared unavailable field
+    # with a conflicting alias. Strings must be finite numerals, not labels.
+    value = row.get(field, row.get(alias))
+    return None if isinstance(value, bool) else _finite_kpi(value)
+
+
+def _quantity_label(value: float) -> str:
+    return f"{value:,.0f}" if value.is_integer() else f"{value:,.6f}".rstrip("0").rstrip(".")
+
+
+def _summary_sales_values(row: Dict[str, Any], amount: float | None) -> List[str]:
+    fields = [f"实收金额=¥{amount:,.2f}"] if amount is not None else []
+    quantity = _summary_number(row, "销售数量", "quantity")
+    if quantity is not None:
+        fields.append(f"销售数量={_quantity_label(quantity)} 件")
+    orders = _summary_number(row, "订单数", "orders")
+    if orders is not None and orders >= 0 and orders.is_integer():
+        fields.append(f"订单数={orders:,.0f} 笔")
+    return fields
+
+
+def _summary_products(rows: Any, *, descending: bool, limit: int) -> str:
+    ranked: List[Tuple[float, str]] = []
+    for row in _summary_rows(rows):
+        name = _summary_label(row.get("商品名称", row.get("name")))
+        amount = _summary_number(row, "实收金额", "amount")
+        if name is None or amount is None:
+            continue
+        ranked.append((amount, f"{name}（{'，'.join(_summary_sales_values(row, amount))}）"))
+    ranked.sort(key=lambda item: item[0], reverse=descending)
+    return "；".join(text for _, text in ranked[:limit])
+
+
+def _summary_categories(rows: Any) -> str:
+    entries = []
+    for row in _summary_rows(rows):
+        category = _summary_label(row.get("收入分类", row.get("category")))
+        if category is None:
+            continue
+        amount = _summary_number(row, "实收金额", "revenue")
+        proxy = _summary_number(row, "毛利率", "margin")
+        fields = [f"实收金额=¥{amount:,.2f}"] if amount is not None else []
+        if proxy is not None:
+            fields.append(f"毛利率代理={proxy:.1%}")
+        if fields:
+            entries.append(f"{category}（{'，'.join(fields)}）")
+        if len(entries) == 6:
+            break
+    return "；".join(entries)
+
+
+_WEEKDAYS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+_EN_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _summary_weekdays(rows: Any) -> Tuple[str, str]:
+    dated, undated = [], []
+    for row in _summary_rows(rows):
+        day_text = row.get("日期", row.get("date"))
+        fields = _summary_sales_values(row, _summary_number(row, "实收金额", "revenue"))
+        if not fields:
+            continue
+        if day_text is not None:
+            if not isinstance(day_text, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", day_text) is None:
+                continue
+            try:
+                day = date.fromisoformat(day_text)
+            except ValueError:
+                continue
+            dated.append(f"{day.isoformat()} {_WEEKDAYS[day.weekday()]}（{'，'.join(fields)}）")
+        else:
+            number = _summary_number(row, "周几", "weekday")
+            if number is not None and number.is_integer() and 0 <= number < 7:
+                weekday = _WEEKDAYS[int(number)]
+            else:
+                value = _summary_label(row.get("周几", row.get("weekday")))
+                if value in _WEEKDAYS:
+                    weekday = value
+                elif value and value.lower() in _EN_WEEKDAYS:
+                    weekday = _WEEKDAYS[_EN_WEEKDAYS.index(value.lower())]
+                else:
+                    continue
+            undated.append(f"{weekday}（{'，'.join(fields)}）")
+        if len(dated) + len(undated) == 7:
+            break
+    return "；".join(dated), "；".join(undated)
+
+
 def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
     """Compress dashboard JSON into a small business snapshot for the LLM."""
     if not payload:
@@ -376,6 +472,31 @@ def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
                 + "，".join(changes)
             )
 
+    if snapshot_id and deltas.get("basis") == "half_period":
+        try:
+            a, b, c, d = (date.fromisoformat(value) for value in dates)
+        except (ValueError, TypeError):
+            pass
+        else:
+            if a <= b < c <= d and b - a == d - c and (c - b).days == 2:
+                excluded = (b + timedelta(days=1)).isoformat()
+                parts.append(f"为保持前后等长，{excluded} 未纳入比较；这不表示该日为零。")
+
+    daily = payload.get("dailyEvidence") if snapshot_id else None
+    if isinstance(daily, list) and daily:
+        lines = []
+        for row in daily[-31:]:
+            amounts = []
+            revenue = _finite_kpi(row.get("revenue"))
+            if revenue is not None:
+                amounts.append(f"实收 ¥{revenue:,.2f}")
+            if type(row.get("orders")) is int:
+                amounts.append(f"订单 {row['orders']:,} 笔")
+            if amounts:
+                lines.append(f"{row['date']}：" + "，".join(amounts))
+        if lines:
+            parts.append("### 快照日级记录（最近最多 31 个有记录的日期；未列日期不能推为零，当日可能未完结）：" + "；".join(lines))
+
     diagnosis = payload.get("revenueDiagnosis")
     if snapshot_id and isinstance(diagnosis, dict):
         if diagnosis.get("status") == "ready":
@@ -396,28 +517,23 @@ def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
         parts.append(f"### 业务提醒：{text}")
 
     sales_available = not _kpi_unavailability(payload, "revenue")
-    top_products = (payload.get("topProducts") or []) if sales_available else []
-    if top_products:
-        text = "，".join(
-            f"{item.get('name')}({_fmt_money(item.get('amount'))})" for item in top_products[:8]
-        )
-        parts.append(f"### 热销商品 TOP：{text}")
+    if sales_available:
+        top_products = _summary_products(payload.get("topProducts"), descending=True, limit=8)
+        if top_products:
+            parts.append(f"### 商品榜（按实收金额降序，不是销量排名；仅显示前列）：{top_products}")
 
-    category_margin = (payload.get("categoryMargin") or []) if sales_available else []
-    if category_margin:
-        text = "，".join(
-            f"{item.get('category')}(毛利率{_fmt_pct(item.get('margin'))})"
-            for item in category_margin[:6]
-        )
-        parts.append(f"### 分类毛利：{text}")
+        categories = _summary_categories(payload.get("categoryMargin"))
+        if categories:
+            parts.append(
+                "### 收入分类概览（毛利率代理并未核算真实成本，不能用来比较分类盈利）："
+                + categories
+            )
 
-    weekday_pattern = (payload.get("weekdayPattern") or []) if sales_available else []
-    if weekday_pattern:
-        text = "，".join(
-            f"{item.get('weekday')}:{_fmt_money(item.get('revenue'))}"
-            for item in weekday_pattern[:7]
-        )
-        parts.append(f"### 周节律(各星期营收)：{text}")
+        dated, undated = _summary_weekdays(payload.get("weekdayPattern"))
+        if dated:
+            parts.append(f"### 带星期的单日记录（仅列部分日期，不是全期按星期汇总）：{dated}")
+        if undated:
+            parts.append(f"### 旧版星期记录（未提供具体日期，不能据此比较整个时段）：{undated}")
 
     efficiency = (payload.get("efficiency") or {}) if sales_available else {}
     if efficiency:
@@ -432,10 +548,10 @@ def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
         except Exception:
             pass
 
-    slow_movers = (payload.get("slowMovers") or []) if sales_available else []
-    if slow_movers:
-        text = "，".join(str(item.get("name")) for item in slow_movers[:5])
-        parts.append(f"### 滞销商品：{text}")
+    if sales_available:
+        slow_movers = _summary_products(payload.get("slowMovers"), descending=False, limit=5)
+        if slow_movers:
+            parts.append(f"### 低实收商品（按实收金额升序，不是销量排名；仅显示部分）：{slow_movers}")
 
     result = "\n".join(parts)
     if cache_key is not None:
@@ -445,7 +561,16 @@ def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
     return result
 
 
-def _build_system_prompt(context: str) -> str:
+def _build_system_prompt(context: str, *, sample_only: bool = False) -> str:
+    if sample_only:
+        return (
+            "你是门店经营分析助手。只根据当前这份脱敏样本的已核验看板摘要回答。"
+            "对话历史只用于理解追问，不能当作数据来源；样本不得描述为真实门店数据。"
+            "不要调用工具，不要换日期、数据源或猜测缺失指标。"
+            "如果问题超出当前样本时段或需要未提供的明细、天气、预测，明确说明此样本无法核验。"
+            "实收变化分解不是因果结论。\n\n"
+            f"{context}"
+        )
     return SYSTEM_TEMPLATE.replace("{context}", context).replace(
         "{domain}", DOMAIN_KNOWLEDGE
     )
@@ -787,7 +912,7 @@ def _get_bound_llm() -> Any:
 
 async def _answer_node(state: AIState) -> Dict[str, Any]:
     llm = _get_bound_llm()
-    system = _build_system_prompt(state["context"])
+    system = _build_system_prompt(state["context"], sample_only=state.get("sample_only", False))
     messages: List[BaseMessage] = [SystemMessage(content=system)]
     messages.extend(state["messages"])
     response = await llm.ainvoke(messages)
@@ -804,13 +929,40 @@ _CHECKPOINTER = MemorySaver()
 MAX_GRAPH_STEPS = max(2, int(os.getenv("AI_MAX_GRAPH_STEPS", "12")))
 
 
+def _after_answer(state: AIState) -> str:
+    next_node = tools_condition(state)
+    if next_node == "tools" and state.get("sample_only", False):
+        return "sample_scope"
+    return next_node
+
+
+def _deny_sample_tools(state: AIState) -> Dict[str, Any]:
+    """Respond to every call without reaching the real ToolNode or starting a worker."""
+    return {"messages": [
+        ToolMessage(
+            tool_call_id=call["id"],
+            name=call["name"],
+            status="error",
+            content=json.dumps({
+                "ok": False,
+                "code": "sample_scope_only",
+                "sourceKind": "bundled_sample",
+                "error": "当前脱敏样本只支持当前看板摘要，无法查询其他日期或未提供的明细。",
+            }, ensure_ascii=False),
+        )
+        for call in state["messages"][-1].tool_calls
+    ]}
+
+
 def _build_graph(checkpointer: Any = None):
     g = StateGraph(AIState)
     g.add_node("answer", _answer_node)
     g.add_node("tools", ToolNode(GRAPH_TOOLS))
+    g.add_node("sample_scope", _deny_sample_tools)
     g.add_edge(START, "answer")
-    g.add_conditional_edges("answer", tools_condition)
+    g.add_conditional_edges("answer", _after_answer, ["tools", "sample_scope", END])
     g.add_edge("tools", "answer")
+    g.add_edge("sample_scope", "answer")
     return g.compile(checkpointer=checkpointer)
 
 
@@ -834,6 +986,8 @@ async def stream_answer(
     context: str,
     history: List[Dict[str, str]] | None = None,
     thread_id: str | None = None,
+    *,
+    sample_only: bool = False,
 ) -> AsyncGenerator[Dict[str, Any], None]:
     """Yield token, tool-status and usage events as the LangGraph run streams."""
     history = history or []
@@ -850,7 +1004,7 @@ async def stream_answer(
     # checkpointer only for callers that do not already provide history;
     # combining both duplicates every previous turn and grows prompts quickly.
     config: Dict[str, Any] = {"recursion_limit": MAX_GRAPH_STEPS}
-    if thread_id and not history:
+    if thread_id and not history and not sample_only:
         graph = get_graph(checkpointer=_CHECKPOINTER)
         config["configurable"] = {"thread_id": thread_id}
     else:
@@ -858,7 +1012,10 @@ async def stream_answer(
 
     tool_signaled = False
     astream_kwargs: Dict[str, Any] = {
-        "input": {"messages": messages, "context": context, "question": question},
+        # Submit the source policy on every turn, including live turns following
+        # sample turns in a server-managed conversation.
+        "input": {"messages": messages, "context": context, "question": question,
+                  "sample_only": sample_only},
         "stream_mode": "messages",
         "config": config,
     }
@@ -874,6 +1031,10 @@ async def stream_answer(
                 usage_by_call[call_id] = usage
             # The model requested a tool call — surface a "querying" status once.
             tool_chunks = getattr(chunk, "tool_call_chunks", None)
+            if tool_chunks and sample_only:
+                # The sample branch refuses these; don't tell the user we are
+                # fetching data when no external tool will execute.
+                continue
             if tool_chunks and not tool_signaled:
                 tool_signaled = True
                 tool_name = ""

@@ -143,6 +143,22 @@ restart or a different replica) returns HTTP 409 and asks the user to refresh;
 an explicitly selected date never silently switches to the current month.
 Old clients may still send an exact date/range but do not get version pinning.
 
+For a server-confirmed bundled sample snapshot, both chat endpoints use the
+pinned summary only. The graph refuses tool calls before execution and never
+reads PosPal, weather or another time window for that turn. A question outside
+the sample coverage should be answered as unavailable, not with a live fallback.
+The browser resends the original snapshot on retry and sends prior sample
+messages only for that same snapshot; prior live conversation is not supplied
+as sample evidence. This does not turn the model into a deterministic answerer:
+the route is enforced, while wording and factual accuracy still need evaluation.
+
+The snapshot also retains up to 31 observed daily aggregates (date, validated
+net receipts and order count only). A missing date is not zero, and a
+single day excluded from an odd-length comparison does not imply inactivity.
+Product rankings in the summary are based on receipts, not an all-product
+ranking by units. The category margin row is a report-derived proxy, not a
+cost-based financial margin or a basis for purchasing decisions.
+
 
 `build_context_from_payload()` converts the dashboard JSON into a compact text
 snapshot containing:
