@@ -1,14 +1,24 @@
 # AI-BI
 
-[简体中文](README_zh.md)
+[简体中文](README_zh.md) · [Run the demo](#run-the-demo) · [Evaluation](#what-was-measured)
 
-**A retail dashboard for answering “How did the store do, and what should I look at next?”** See sales, best-selling products, write-offs and stored-value card activity in one browser tab. An optional AI assistant lets you ask follow-up questions about those numbers.
+**A retail analytics dashboard and an AI assistant that answers from store data.**
 
-**Try it with the included sample data. No store account, API key, or database setup is needed for the dashboard.**
+See how the store performed, check what moved sales, and ask follow-up questions about the numbers. AI-BI was adapted from a privately deployed retail workflow. The public demo uses bundled, anonymized data.
 
-## Try the dashboard
+![AI-BI's English retail dashboard showing the July sample and a breakdown of the change in net sales](docs/images/july-sample-en.webp)
 
-You need Git and Python (CI uses Python 3.11). In a macOS or Linux terminal:
+## Start with one question
+
+> **Why did net sales change in July?**
+
+In the [bundled July sample](prewarmed_cache/pospal-months/2026-07), net sales were **¥205,391.41 across 7,109 distinct receipts**. Compare July 1–15 with July 17–31 and net sales rose **¥13,362.70**. The dashboard attributes **¥12,604.58** of that change to order count and **¥758.12** to average order value. Expand the calculation to verify the two periods. July 16 is excluded to keep them the same length, not because sales were zero.
+
+This is an arithmetic breakdown, not a claim that a promotion or other event caused the change.
+
+## Run the demo
+
+**No store account, database setup, or model key is needed to explore the sample dashboard.** You need Git and Python 3.11 (the version used by CI).
 
 ```bash
 git clone https://github.com/Kevoyuan/AI-BI.git
@@ -19,47 +29,46 @@ python -m pip install -r requirements.txt
 python web_dashboard_server.py --host 127.0.0.1 --port 8600 --no-prewarm
 ```
 
-On Windows PowerShell, use `py -3.11 -m venv .venv` and `.\.venv\Scripts\Activate.ps1` for the two environment commands. The other steps are the same.
+Open [the July sample](http://127.0.0.1:8600/?demo=1) and look for **What moved net sales?** You can switch between English and Chinese in the sidebar. Stop the server with **Ctrl+C**.
 
-1. Open the [July sample directly](http://127.0.0.1:8600/?demo=1), or click **Try sample data** on the home page.
-2. In **What moved net sales?**, see how much of the change tracks order count versus average order value. Expand **Check the dates and calculation** to verify both periods and the arithmetic.
-3. Switch languages in the sidebar. Stop the local server with **Ctrl+C**.
+<details>
+<summary>Windows PowerShell</summary>
 
-The sample uses bundled July 2026 reports and fixed example cost assumptions. It never uses your live POS cache or connects to a model. A missing write-off report remains unverified, not zero. The [sample API](http://127.0.0.1:8600/api/dashboard/sample) returns the dashboard and the ID used to request the same comparison.
+Use `py -3.11 -m venv .venv` and `.\.venv\Scripts\Activate.ps1` for the two environment commands. The other steps are the same.
 
-## Ask the AI assistant (optional)
+</details>
 
-Create a `.env` file in the repo root with `DEEPSEEK_API_KEY` set to your real key. If your OpenAI-compatible provider needs a different endpoint or model ID, set `DEEPSEEK_BASE_URL` and `DEEPSEEK_MODEL` too. See [the configuration example](.env.example). Restart the server, load a sample month, and open **AI Assistant** (`AI 助手`).
+**Optional: turn on chat.** Create a local `.env` with `DEEPSEEK_API_KEY`; see [the configuration example](.env.example) for an OpenAI-compatible endpoint or different model. Restart the server, return to the sample dashboard and open **AI Assistant**. Try “What were net sales and order count on July 16?” or “Which product led by net sales, and how many receipts included it?” Chat sends the question and relevant context to the configured provider and can incur charges. Never commit `.env`.
 
-Try asking:
+## What was measured
 
-- “What were my best-selling products in the selected month?”
-- “Which hours were busiest, and what did the average order look like?”
-- “Which product categories contributed the most revenue?”
+| Test on public, anonymized fixtures | Result |
+| --- | --- |
+| [Deterministic data and diagnosis checks](evals/README.md) | 15 of 15 passed; no model required |
+| [28-question evidence comparison](evals/portfolio-evidence.md): direct model, no store data | 1/20 answerable questions correct · 8/8 correctly declined |
+| Same model, raw dashboard snapshot JSON | 20/20 correct · 8/8 correctly declined |
+| Same model, AI-BI's generated evidence summary | 20/20 correct · 8/8 correctly declined |
 
-The model picks which reports or analysis tools to use. Python calculates the numbers, and the assistant explains them, sometimes with a chart or table. It does not execute model-written code.
+The exploratory model comparison used **GPT-6.2 Astra High** and the **July sample**. It shows that the summary preserved the evidence needed to answer the questions. It **did not outperform raw snapshot JSON** on this set. This experiment used an unmerged metrics patch on top of the referenced main commit; it is **not** an end-to-end DeepSeek score or a claim about accuracy on other stores. [See the method and per-question results](evals/portfolio-evidence.md).
 
-AI requests go to the model provider you configure and may incur costs. Use the sample data for a first run. Before connecting a real store or enabling AI on store data, read the [security and data-handling notes](docs/security.md), and never commit `.env`.
+## How it works
 
-## Where the data comes from
+![Architecture: POS and bundled reports feed a Python dashboard and a LangGraph assistant](docs/images/system_architecture.svg)
 
-- **Sample data:** sanitized retail snapshots are bundled in [`prewarmed_cache/`](prewarmed_cache/pospal-months). An unbundled month needs a local cache or credentials for the connected store.
-- **Your store:** the live dashboard integration is for **PosPal**. Set `POSPAL_USER` and `POSPAL_PASSWORD` in your local `.env`; see [the data pipeline](docs/data-pipeline.md). The [synthetic SQLite generator](data/mock/generate_mock_data.py) is a separate example, not a way to load custom data into the dashboard.
+- **Python calculates; the model explains.** PosPal reports and Parquet snapshots feed the dashboard. The assistant reads the selected dashboard snapshot and can use a fixed set of Python tools for live-store analysis. It does not execute model-written code.
+- **Missing is not zero.** Source checks distinguish unavailable inputs from verified zero activity. For example, an unverified write-off report stays unavailable; estimated margins are not presented as audited profit.
+- **The sample stays on the sample.** Demo chats are pinned to the selected snapshot and cannot call live POS or weather tools. The browser streams answers; the WeChat client example submits a background job and polls for the result.
 
-## For developers
+**Stack:** Python, pandas, PyArrow/Parquet, LangGraph/LangChain, ECharts, browser JavaScript, and a lightweight Python HTTP/SSE server.
 
-AI-BI is a public showcase adapted from a privately deployed retail system. The browser dashboard uses a Python API; chat is orchestrated with LangGraph and a fixed set of retail analysis tools. Cached reports keep the UI responsive while data refreshes. The browser streams chat responses; the WeChat client example polls for a completed background job instead.
+## Go deeper
 
-[![Architecture overview: the same reports feed the dashboard and the optional AI assistant.](docs/images/system_architecture.svg)](docs/images/system_architecture.svg)
+[Data pipeline and metric definitions](docs/data-pipeline.md) · [AI assistant](docs/agent-system.md) · [Architecture and deployment](docs/architecture.md) · [Security and data handling](docs/security.md)
 
-- [Offline retail evaluation](evals/README.md): 15 independently specified cases for the data pipeline and deterministic diagnosis; not a model score. Run `python -m evals.retail`.
-- [Architecture and deployment options](docs/architecture.md) · [Why the system works this way](docs/decisions.md)
-- [Dashboard](docs/WEB_DASHBOARD.md) · [AI assistant](docs/agent-system.md) · [Data pipeline](docs/data-pipeline.md)
-- [WeChat integration reference](miniprogram/README.md): a client example, not a complete runnable mini program. The Vercel entry supports the dashboard, not AI chat.
-
-Run the same checks as CI (Node.js 22 for the frontend tests):
+Live store data requires your own PosPal credentials. The Vercel entry supports the dashboard only; full chat needs the Python server or the [container deployment](docs/architecture.md). The [WeChat client](miniprogram/README.md) is an integration example, not a complete mini program.
 
 ```bash
+python -m evals.retail
 python -m pytest -q
 node --test tests/*.test.mjs tests/*.test.js
 ```
