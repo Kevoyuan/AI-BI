@@ -4,8 +4,6 @@
 
 **See your store’s sales, orders, and top products in one place.** Use the dashboard to see what changed, then ask the optional AI assistant about the numbers. The demo comes with anonymized retail data.
 
-![AI-BI dashboard with July sales, orders, and a breakdown of the change in net sales](docs/images/july-sample-en.webp)
-
 ## Run the demo
 
 **No store account, database setup, or model key is needed to explore the sample dashboard.** You need Git and Python 3.11 (the version used by CI).
