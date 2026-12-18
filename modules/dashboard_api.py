@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from modules.order_identity import scope_order_ids
 from modules.revenue_diagnosis import diagnose_revenue_change
 from modules.pospal_live_data import (
     LivePospalData,
@@ -120,12 +121,7 @@ def _concat_live_data(parts: list[LivePospalData]) -> LivePospalData:
             frame = getattr(part, field)
             if frame.empty:
                 continue
-            if len(parts) > 1 and part.order_namespace and "流水号" in frame:
-                # The privacy map restarts in each month. Prefix its labels the same
-                # way in each report, retaining intra-bundle joins and multi-item orders.
-                frame = frame.copy()
-                frame["流水号"] = part.order_namespace + ":" + frame["流水号"].astype("string")
-            frames.append(frame)
+            frames.append(scope_order_ids(frame, part.order_namespace, multi_month=len(parts) > 1))
         return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
     checks = [(part.order_namespace, core_metric_quality(part)) for part in parts]

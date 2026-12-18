@@ -180,6 +180,13 @@ exposing internal exception text.
 - Invalid or oversized JSON body: HTTP 400 or 413.
 - Analysis exception: `run_analysis` returns an `error` field for the model to
   explain.
+- A supplied date that cannot be parsed, or a range missing either endpoint,
+  returns a tool error before a data lookup. It never silently selects the
+  current month. An omitted date still uses the tool’s documented default.
+  Exact start/end dates are preserved when the request also supplies matching
+  year/month fields. Relative dates use the store’s clock (Asia/Shanghai);
+  the explicit `month` preset means month-to-date, whereas `YYYY-MM`
+  identifies the whole calendar month.
 - Tool deadline exceeded, all slots busy, or a tool raising: the bounded wrapper
   returns `{"ok": false, "error": ...}` so the model can explain and suggest a
   retry, instead of the graph aborting into a generic server error.

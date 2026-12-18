@@ -8,11 +8,12 @@ import pytest
 sys.path.insert(0, ".")
 
 from modules import analysis_tools as at  # noqa: E402
+from modules.pospal_live_data import store_today  # noqa: E402
 
 
 def _synthetic_sales(days=60) -> pd.DataFrame:
     """Daily revenue with a mild upward trend + weekday rhythm."""
-    today = date.today()
+    today = store_today()
     rows = []
     for i in range(days):
         d = today - timedelta(days=days - 1 - i)
@@ -23,7 +24,7 @@ def _synthetic_sales(days=60) -> pd.DataFrame:
 
 
 def test_resolve_window_presets():
-    today = date.today()
+    today = store_today()
     s, e = at.resolve_window({"preset": "today"})
     assert (s, e) == (today, today)
     s, e = at.resolve_window({"preset": "week"})

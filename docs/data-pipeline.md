@@ -108,6 +108,12 @@ Parsed data is passed through `sanitize_live_data()` before it enters the cache
 or response. Identifier columns are replaced with stable synthetic labels.
 Product names and business measures remain available for analysis.
 
+For anonymized monthly bundles, receipt identifiers are unique only within
+that bundle. On cross-month reads, the dashboard and AI full-sales analyses
+use the same monthly namespacing rule before grouping or counting receipts.
+Unscoped source identifiers are not rewritten; missing values are not
+converted to receipts.
+
 ## Cache TTL summary
 
 | Cache | Default |
