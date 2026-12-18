@@ -821,3 +821,23 @@ def test_tool_timeout_becomes_a_tool_message(monkeypatch):
     assert result["messages"][-1].content == "分析完成"
     ai._GRAPH = None
     ai._STATEFUL_GRAPH = None
+
+
+def test_sample_stream_does_not_report_false_live_tool_activity(monkeypatch):
+    monkeypatch.setattr(ai, "_GRAPH", None)
+    model = _tool_call_llm(monkeypatch, rounds=1, final_text="当前脱敏样本没有天气证据。")
+    seen = []
+    _stub_weather(monkeypatch, seen)
+
+    async def run():
+        return [
+            item async for item in ai.stream_answer(
+                "这周天气如何？", "脱敏样本 2026-07", sample_only=True,
+            )
+        ]
+
+    events = asyncio.run(run())
+    assert model["calls"] == 2  # fake requested a tool and received the scope error
+    assert seen == []
+    assert not any(event.get("status") == "tool" or event.get("error") for event in events)
+    assert "".join(event.get("token", "") for event in events) == "当前脱敏样本没有天气证据。"

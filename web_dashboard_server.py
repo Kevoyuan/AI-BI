@@ -19,6 +19,7 @@ import os
 import re
 import threading
 from datetime import date
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -199,16 +200,19 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "所选看板数据已失效，请刷新看板后重新提问",
                              "code": "snapshot_expired"}, status=409)
 
+        server_source = False
         if "snapshotId" in body:
             source = DASHBOARD_SNAPSHOTS.read(body["snapshotId"])
             if source is None or (query and (source.get("meta") or {}).get("range") != query.label()):
                 unavailable()
                 return None
+            server_source = True
         elif query is not None:
             # Older clients sent a range, sometimes also a small dashboard payload.
             # Honor that range, even if it is not warm; never substitute this month.
             try:
                 source = _get_cached_payload(query, refresh=False)
+                server_source = True
             except RuntimeError:
                 source = payload
             source_meta = source.get("meta") if isinstance(source, dict) else None
@@ -220,6 +224,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
         else:
             try:
                 source = _get_cached_payload(DashboardQuery.current(), refresh=False)
+                server_source = True
             except RuntimeError:
                 source = {}
 
@@ -236,7 +241,15 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "经营数据无法解析，请刷新看板后重试"}, status=503)
             return None
 
-        thread_id = None if history else body.get("thread_id")
+        # Policy comes from the same authoritative projection as the answer
+        # context, not from caller-provided payloads, flags, or model arguments.
+        meta = source.get("meta") if isinstance(source, dict) else None
+        sample_only = server_source and isinstance(meta, dict) and meta.get("sourceKind") == "bundled_sample"
+        if sample_only:
+            stream_answer = partial(stream_answer, sample_only=True)
+        # Sample requests must not reopen an existing live tool transcript.
+        # Browser-supplied history still supports ordinary sample follow-ups.
+        thread_id = None if sample_only or history else body.get("thread_id")
         return question, context, history, thread_id, stream_answer
 
     def _handle_ai_cost_config(self) -> None:

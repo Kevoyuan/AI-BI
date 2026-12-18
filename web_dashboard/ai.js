@@ -684,7 +684,7 @@ const AI = (() => {
     return consumeStream(response, bubble, controller);
   }
 
-  function showRetry(bubble, message, question) {
+  function showRetry(bubble, message, question, retryOptions) {
     bubble.innerHTML = renderMarkdown("⚠️ " + message, true).html;
     if (!doc) return;
     const button = doc.createElement("button");
@@ -694,7 +694,7 @@ const AI = (() => {
     button.addEventListener("click", () => {
       const wrap = bubble.parentElement;
       if (wrap) wrap.remove();
-      ask(question, { reuseUserMessage: true });
+      return ask(question, { ...retryOptions, reuseUserMessage: true });
     });
     bubble.appendChild(button);
   }
@@ -703,20 +703,33 @@ const AI = (() => {
     question = (question || "").trim();
     if (!question || busy) return;
 
+    const submittedPayload = options.submittedPayload || win.DashboardState?.payload;
+    const isSample = submittedPayload?.meta?.sourceKind === "bundled_sample";
+    const expectSample = isSample || !!options.expectSample
+      || (!options.submittedPayload && !!win.DashboardState?.sampleMode);
+    const sampleSnapshot = isSample ? submittedPayload?.snapshotId : undefined;
+    const chatReady = expectSample
+      ? !!sampleSnapshot
+      : !!(submittedPayload?.snapshotId || submittedPayload?.meta?.range);
+    const priorHistory = options.priorHistory || (options.reuseUserMessage ? history.slice(0, -1) : history)
+      .filter((message) => expectSample ? !!sampleSnapshot && message.sampleSnapshot === sampleSnapshot : !message.sampleSnapshot)
+      .map(({ role, content }) => ({ role, content }));
     if (!options.reuseUserMessage) {
       appendMessage("user", question);
-      history.push({ role: "user", content: question });
+      history.push({ role: "user", content: question, sampleSnapshot: expectSample ? sampleSnapshot || "pending" : undefined });
+      persistCurrent();
+    } else if (expectSample && chatReady && history.at(-1)?.sampleSnapshot === "pending") {
+      history[history.length - 1].sampleSnapshot = sampleSnapshot;
       persistCurrent();
     }
 
-    const submittedPayload = win.DashboardState?.payload; // retries use the original visible version
     setScope();
     if (els.pageSuggestions) els.pageSuggestions.style.display = "none";
     if (els.drawerSuggestions) els.drawerSuggestions.style.display = "none";
 
     const bubble = appendMessage("assistant", "");
-    if (!submittedPayload?.snapshotId && !submittedPayload?.meta?.range) {
-      showRetry(bubble, t("看板数据尚未就绪，请先加载所选日期的数据。"), question);
+    if (!chatReady) {
+      showRetry(bubble, t("看板数据尚未就绪，请先加载所选日期的数据。"), question, { expectSample });
       return;
     }
     setBusy(true);
@@ -730,7 +743,7 @@ const AI = (() => {
           bubble.innerHTML = `<div class="ai-tool">${t("连接稍慢，正在重试（2/2）…")}</div>`;
         }
         try {
-          result = await streamAttempt(question, history.slice(0, -1), bubble, submittedPayload);
+          result = await streamAttempt(question, priorHistory, bubble, submittedPayload);
           break;
         } catch (error) {
           lastError = error;
@@ -742,12 +755,12 @@ const AI = (() => {
         if (lastError?.code === "snapshot_expired" || lastError?.code === "invalid_range") {
           renderChat(bubble, "⚠️ " + lastError.message, false);
         } else {
-          showRetry(bubble, `网络或解析错误：${lastError?.message || "请求失败"}`, question);
+          showRetry(bubble, `网络或解析错误：${lastError?.message || "请求失败"}`, question, { submittedPayload, expectSample, priorHistory });
         }
         return;
       }
       if (result.full) renderChat(bubble, result.full, true);
-      history.push({ role: "assistant", content: result.full || "" });
+      history.push({ role: "assistant", content: result.full || "", sampleSnapshot });
       persistCurrent();
       recordUsage(result.usage);
     } finally {
