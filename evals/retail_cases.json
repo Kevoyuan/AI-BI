@@ -1,0 +1,132 @@
+{
+  "schemaVersion": 1,
+  "cases": [
+    {
+      "id": "sample_july_equal_periods", "stage": "dashboard", "source": "bundled",
+      "months": [7], "query": [2026, 7],
+      "oracle": "Fixed July sample: independently summed line amounts and counted distinct tickets. The comparable spans are 1–15 and 17–31; July 16 is not compared.",
+      "expected": {
+        "kpis": {"revenue": 205391.41, "orders": 7109, "avgTicket": 28.89174427},
+        "meta": {"sourceKind": "bundled_sample", "currency": "CNY"},
+        "kpiDeltas": {"comparison": {"baseline": {"dateFrom": "2026-07-01", "dateTo": "2026-07-15"}, "current": {"dateFrom": "2026-07-17", "dateTo": "2026-07-31"}}, "avgTicket": {"delta": 0.0076412307}},
+        "revenueDiagnosis": {"status": "ready", "currency": "CNY", "metrics": {"baseline": {"revenue": 92936.16, "orders": 3227, "avgTicket": 28.80}, "current": {"revenue": 106298.86, "orders": 3663, "avgTicket": 29.02}}, "change": {"revenue": 13362.70, "orders": 436, "avgTicket": 0.22}, "drivers": {"orders": 12604.58, "avgTicket": 758.12, "primary": "orders"}}
+      }
+    },
+    {
+      "id": "sample_june_july_distinct_namespaces", "stage": "dashboard", "source": "bundled",
+      "months": [6, 7], "query": [2026, 6, "2026-06-01", "2026-07-31"],
+      "oracle": "June 120969.72 / 4312, July 205391.41 / 7109. Each archived month has its own anonymous order namespace. No June 1–6 sales rows, so no complete comparable baseline.",
+      "expected": {
+        "kpis": {"revenue": 326361.13, "orders": 11421, "avgTicket": 28.57553016, "loss": null},
+        "metricQuality": {"loss": {"status": "unverified"}},
+        "revenueDiagnosis": {"status": "unavailable", "reason": "incomplete_period"}
+      }
+    },
+    {
+      "id": "missing_sales_and_loss", "stage": "dashboard", "source": "reports",
+      "sales": null, "loss": null, "query": [2026, 7],
+      "oracle": "No files is not a recorded zero.",
+      "expected": {
+        "kpis": {"revenue": null, "orders": null, "avgTicket": null, "loss": null},
+        "metricQuality": {"revenue": {"status": "missing"}, "orders": {"status": "missing"}, "loss": {"status": "missing"}},
+        "revenueDiagnosis": {"status": "unavailable"}
+      }
+    },
+    {
+      "id": "malformed_amount_keeps_order_identity", "stage": "dashboard", "source": "reports",
+      "sales": [["2026-07-01", "A", "not a number"]], "loss": [], "query": [2026, 7],
+      "oracle": "One valid source ID; bad revenue contaminates average ticket but not order count. An empty report with valid loss headers is a verified zero.",
+      "expected": {
+        "kpis": {"revenue": null, "orders": 1, "avgTicket": null, "loss": 0},
+        "metricQuality": {"revenue": {"status": "invalid"}, "orders": {"status": "available"}, "loss": {"status": "empty"}},
+        "revenueDiagnosis": {"status": "unavailable"}
+      }
+    },
+    {
+      "id": "unreadable_loss_is_not_zero", "stage": "dashboard", "source": "reports",
+      "sales": [["2026-07-01", "A", 15]], "loss": "unreadable", "query": [2026, 7],
+      "oracle": "A corrupt workbook does not erase the good sales report; one sale of 15, no reliable loss value.",
+      "expected": {
+        "kpis": {"revenue": 15, "orders": 1, "avgTicket": 15, "loss": null},
+        "metricQuality": {"revenue": {"status": "available"}, "loss": {"status": "invalid"}}
+      }
+    },
+    {
+      "id": "validated_empty_is_distinct_from_zero", "stage": "dashboard", "source": "reports",
+      "sales": [], "loss": [], "query": [2026, 7],
+      "oracle": "Valid header-only exports establish zero activity; 0/0 is not a ticket value.",
+      "expected": {
+        "kpis": {"revenue": 0, "orders": 0, "avgTicket": null, "loss": 0},
+        "metricQuality": {"revenue": {"status": "empty"}, "orders": {"status": "empty"}, "avgTicket": {"status": "not_applicable"}, "loss": {"status": "empty"}},
+        "revenueDiagnosis": {"status": "unavailable"}
+      }
+    },
+    {
+      "id": "recorded_zero_is_valid", "stage": "dashboard", "source": "reports",
+      "sales": [["2026-07-01", "A", 0]], "loss": [["2026-07-01", 0]], "query": [2026, 7],
+      "oracle": "Recorded zero revenue and zero loss are not missing; one unique order has ticket value zero.",
+      "expected": {
+        "kpis": {"revenue": 0, "orders": 1, "avgTicket": 0, "loss": 0},
+        "metricQuality": {"revenue": {"status": "available"}, "avgTicket": {"status": "available"}, "loss": {"status": "available"}}
+      }
+    },
+    {
+      "id": "same_order_multiple_lines_and_signed_refund", "stage": "dashboard", "source": "reports",
+      "sales": [["2026-07-01", "A", 60], ["2026-07-01", "A", 20], ["2026-07-01", "B", -15]], "loss": null, "query": [2026, 7],
+      "oracle": "60 + 20 − 15 = 65 net received. Unique source identifiers A and B make 2 transactions (including the refund receipt), so 65/2 = 32.50.",
+      "expected": {"kpis": {"revenue": 65, "orders": 2, "avgTicket": 32.5}}
+    },
+    {
+      "id": "periods_cut_at_last_completed_store_day", "stage": "dashboard", "source": "reports",
+      "today": "2026-07-05", "sales": [["2026-07-01", "A", 10], ["2026-07-02", "B", 20], ["2026-07-03", "C", 60], ["2026-07-04", "D", 60], ["2026-07-05", "E", 999], ["2026-07-06", "F", 999]], "loss": [],
+      "query": [2026, 7, "2026-07-01", "2026-07-10"],
+      "oracle": "Only July 1–4 have closed; 10+20=30 vs 60+60=120, equal order counts, so the entire 90 difference is average ticket.",
+      "expected": {
+        "kpiDeltas": {"comparison": {"baseline": {"dateFrom": "2026-07-01", "dateTo": "2026-07-02"}, "current": {"dateFrom": "2026-07-03", "dateTo": "2026-07-04"}}},
+        "revenueDiagnosis": {"status": "ready", "metrics": {"baseline": {"revenue": 30, "orders": 2, "avgTicket": 15}, "current": {"revenue": 120, "orders": 2, "avgTicket": 60}}, "change": {"revenue": 90, "orders": 0, "avgTicket": 45}, "drivers": {"orders": 0, "avgTicket": 90, "primary": "avgTicket"}}
+      }
+    },
+    {
+      "id": "day_before_missing_no_period_substitution", "stage": "dashboard", "source": "reports",
+      "sales": [["2026-07-01", "A", 30], ["2026-07-03", "B", 100]], "loss": [],
+      "query": [2026, 7, "2026-07-03", "2026-07-03"],
+      "oracle": "Comparing July 3 requires July 2, not July 1 or the full month. July 2 is missing.",
+      "expected": {"kpis": {"revenue": 100}, "revenueDiagnosis": {"status": "unavailable", "reason": "missing_previous_day"}}
+    },
+    {
+      "id": "orders_only_day", "stage": "diagnosis",
+      "dates": ["2026-07-01", "2026-07-01", "2026-07-02", "2026-07-02"],
+      "metrics": {"baseline": {"revenue": 100, "orders": 10}, "current": {"revenue": 150, "orders": 15}},
+      "oracle": "Five additional orders at unchanged 10 ticket account for all +50.",
+      "expected": {"status": "ready", "currency": "CNY", "comparison": {"baseline": {"dateFrom": "2026-07-01", "dateTo": "2026-07-01"}, "current": {"dateFrom": "2026-07-02", "dateTo": "2026-07-02"}}, "metrics": {"baseline": {"revenue": 100, "orders": 10, "avgTicket": 10}, "current": {"revenue": 150, "orders": 15, "avgTicket": 10}}, "change": {"revenue": 50, "orders": 5, "avgTicket": 0}, "drivers": {"orders": 50, "avgTicket": 0, "primary": "orders"}}
+    },
+    {
+      "id": "opposite_drivers_cancel", "stage": "diagnosis",
+      "dates": ["2026-07-01", "2026-07-07", "2026-07-08", "2026-07-14"],
+      "metrics": {"baseline": {"revenue": 100, "orders": 10}, "current": {"revenue": 100, "orders": 20}},
+      "oracle": "Order count +10 × midpoint ticket 7.5 = +75; ticket −5 × midpoint count 15 = −75. The headline change is zero, not no activity.",
+      "expected": {"status": "ready", "metrics": {"baseline": {"revenue": 100, "orders": 10, "avgTicket": 10}, "current": {"revenue": 100, "orders": 20, "avgTicket": 5}}, "change": {"revenue": 0, "orders": 10, "avgTicket": -5}, "drivers": {"orders": 75, "avgTicket": -75, "primary": "balanced"}}
+    },
+    {
+      "id": "negative_net_receipts_ticket_driver", "stage": "diagnosis",
+      "dates": ["2026-07-01", "2026-07-01", "2026-07-02", "2026-07-02"],
+      "metrics": {"baseline": {"revenue": -50, "orders": 5}, "current": {"revenue": -20, "orders": 5}},
+      "oracle": "Net received improves by 30 despite remaining negative: same 5 tickets, change −10→−4, exactly 5×6 = 30.",
+      "expected": {"status": "ready", "metrics": {"baseline": {"revenue": -50, "orders": 5, "avgTicket": -10}, "current": {"revenue": -20, "orders": 5, "avgTicket": -4}}, "change": {"revenue": 30, "orders": 0, "avgTicket": 6}, "drivers": {"orders": 0, "avgTicket": 30, "primary": "avgTicket"}}
+    },
+    {
+      "id": "zero_order_denominator_refuses_drivers", "stage": "diagnosis",
+      "dates": ["2026-07-01", "2026-07-07", "2026-07-08", "2026-07-14"],
+      "metrics": {"baseline": {"revenue": 0, "orders": 0}, "current": {"revenue": 60, "orders": 2}},
+      "oracle": "Baseline ticket is undefined. Do not invent a decomposition even though the absolute revenue differs.",
+      "expected": {"status": "unavailable", "reason": "no_orders"}
+    },
+    {
+      "id": "unequal_calendar_spans_are_not_comparable", "stage": "diagnosis",
+      "dates": ["2026-07-01", "2026-07-07", "2026-07-08", "2026-07-15"],
+      "metrics": {"baseline": {"revenue": 700, "orders": 70}, "current": {"revenue": 800, "orders": 80}},
+      "oracle": "Seven vs. eight days at identical daily performance is not evidence of improvement.",
+      "expected": {"status": "unavailable", "reason": "invalid_comparison"}
+    }
+  ]
+}

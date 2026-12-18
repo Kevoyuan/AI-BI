@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -167,7 +168,7 @@ SYSTEM_TEMPLATE = """你是一家示范城市示范区面包店的经营分析�
 - 指出异常、风险与机会
 - 给出具体、低成本的行动建议
 - 金额优先用「万」或具体数值，保持口语化、像真人店长对话
-- 不知道就说不知道，不要编造数据
+- 不知道就说不知道，不要编造数据；核心 KPI 标为不可用时，不得从空表、旧快照或图表缺省值推断为零
 - 不输出与经营无关的闲聊
 
 【数据工具】
@@ -257,6 +258,71 @@ def _fmt_pct(value: Any) -> str:
         return "—"
 
 
+def _finite_kpi(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+_KPI_UNAVAILABILITY = {
+    "missing": "缺少报表",
+    "invalid": "数据异常",
+    "unverified": "数据未核验",
+    "not_applicable": "不适用",
+}
+
+
+def _kpi_unavailability(payload: Dict[str, Any], key: str) -> str | None:
+    status = ((payload.get("metricQuality") or {}).get(key) or {}).get("status")
+    if status is None or status in ("available", "empty"):
+        return None
+    return _KPI_UNAVAILABILITY.get(status, "数据不可用")
+
+
+def _format_core_kpis(payload: Dict[str, Any]) -> str:
+    kpis = payload.get("kpis") or {}
+    cumulative = payload.get("cumulative") or {}
+    # Cumulative margin is already in percentage points; the legacy KPI
+    # stored a fraction. No actual sales denominator means no margin.
+    legacy_margin = _finite_kpi(kpis.get("netProfitRate"))
+    revenue = _finite_kpi(kpis.get("revenue"))
+    cumulative_revenue = _finite_kpi(cumulative.get("实收金额累计"))
+    if revenue is not None and revenue <= 0:
+        margin = None
+    elif cumulative_revenue is not None and cumulative_revenue > 0:
+        margin = _finite_kpi(cumulative.get("总净利润率"))
+    else:
+        margin = legacy_margin * 100 if legacy_margin is not None else None
+
+    revenue_status = _kpi_unavailability(payload, "revenue")
+    items = [
+        ("revenue", "实收金额", kpis.get("revenue"), "money"),
+        ("orders", "订单数", kpis.get("orders"), "count"),
+        ("avgTicket", "客单价", kpis.get("avgTicket", kpis.get("ticket")), "money"),
+        ("loss", "报损金额", kpis.get("loss"), "money"),
+        (None, "储值卡消费", kpis.get("cardConsume"), "money"),
+        (None, "充值金额", kpis.get("cardRecharge", kpis.get("recharge")), "money"),
+    ]
+    if not revenue_status:
+        items.extend([
+            (None, "净利润(估算)", kpis.get("netProfit"), "money"),
+            (None, "净利润率(估算)", margin, "percent"),
+        ])
+    formats = {"money": "¥{:,.2f}", "count": "{:,.0f} 笔", "percent": "{:.1f}%"}
+    values = []
+    for key, label, raw, unit in items:
+        unavailable = _kpi_unavailability(payload, key) if key else None
+        if unavailable:
+            values.append(f"{label}=不可用（{unavailable}）")
+            continue
+        value = _finite_kpi(raw)
+        if value is not None:
+            values.append(f"{label}={formats[unit].format(value)}")
+    return "，".join(values)
+
+
 _CONTEXT_CACHE: Dict[Tuple[str, str], str] = {}
 _MAX_CONTEXT_CACHE = 32
 
@@ -273,8 +339,10 @@ def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
     meta = payload.get("meta") or {}
     range_str = str(meta.get("range") or "")
     gen_at = str(meta.get("generatedAt") or "")
-    if range_str and gen_at:
-        cached = _CONTEXT_CACHE.get((range_str, gen_at))
+    snapshot_id = meta.get("snapshotId")
+    cache_key = ("snapshot", str(snapshot_id)) if snapshot_id else (range_str, gen_at) if range_str and gen_at else None
+    if cache_key is not None:
+        cached = _CONTEXT_CACHE.get(cache_key)
         if cached is not None:
             return cached
 
@@ -282,34 +350,57 @@ def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
     if meta.get("range"):
         parts.append(f"## 当前时间范围：{meta.get('range')}（数据来源：{meta.get('source')}）")
 
-    kpis = payload.get("kpis") or {}
-    if kpis:
-        items = [
-            ("实收金额", kpis.get("revenue")),
-            ("订单数", kpis.get("orders")),
-            ("客单价", kpis.get("ticket")),
-            ("报损金额", kpis.get("loss")),
-            ("储值卡消费", kpis.get("cardConsume")),
-            ("充值金额", kpis.get("recharge")),
-            ("净利润(估算)", kpis.get("netProfit")),
-            ("净利润率", kpis.get("netProfitRate")),
-        ]
-        line = "，".join(f"{key}={_fmt_money(value)}" for key, value in items if value is not None)
-        parts.append(f"### 核心 KPI：{line}")
+    kpi_line = _format_core_kpis(payload)
+    if kpi_line:
+        parts.append(f"### 核心 KPI：{kpi_line}")
+
+    deltas = payload.get("kpiDeltas") or {}
+    comparison = deltas.get("comparison") or {}
+    baseline, current = comparison.get("baseline") or {}, comparison.get("current") or {}
+    dates = [baseline.get("dateFrom"), baseline.get("dateTo"), current.get("dateFrom"), current.get("dateTo")]
+    if all(isinstance(item, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", item) for item in dates):
+        changes = []
+        for key, label in (("revenue", "实收金额"), ("orders", "订单数"), ("avgTicket", "客单价")):
+            item = deltas.get(key)
+            if not isinstance(item, dict):
+                continue
+            delta = None if _kpi_unavailability(payload, key) else _finite_kpi(item.get("delta"))
+            value = "暂无可比数据" if delta is None else f"{delta:+.2%}"
+            changes.append(f"{label}={value}")
+        if changes:
+            parts.append(
+                f"### 已核算的等长时段对比（{dates[0]} 至 {dates[1]} ↔ {dates[2]} 至 {dates[3]}）："
+                + "，".join(changes)
+            )
+
+    diagnosis = payload.get("revenueDiagnosis")
+    if snapshot_id and isinstance(diagnosis, dict):
+        if diagnosis.get("status") == "ready":
+            drivers = diagnosis["drivers"]
+            change = diagnosis["change"]
+            parts.append(
+                "### 当前快照实收变化分解（统计分解，不是因果；勿用其他月份覆盖）："
+                f"实收变化 {change['revenue']:+.2f} 元；"
+                f"订单数贡献 {drivers['orders']:+.2f} 元；"
+                f"客单价贡献 {drivers['avgTicket']:+.2f} 元。"
+            )
+        elif diagnosis.get("status") == "unavailable":
+            parts.append("### 当前快照不具备归因条件；不要猜测实收变化的驱动因素。")
 
     alerts = payload.get("alerts") or []
     if alerts:
         text = "；".join(f"[{item.get('level', '')}]{item.get('title', '')}" for item in alerts[:6])
         parts.append(f"### 业务提醒：{text}")
 
-    top_products = payload.get("topProducts") or []
+    sales_available = not _kpi_unavailability(payload, "revenue")
+    top_products = (payload.get("topProducts") or []) if sales_available else []
     if top_products:
         text = "，".join(
             f"{item.get('name')}({_fmt_money(item.get('amount'))})" for item in top_products[:8]
         )
         parts.append(f"### 热销商品 TOP：{text}")
 
-    category_margin = payload.get("categoryMargin") or []
+    category_margin = (payload.get("categoryMargin") or []) if sales_available else []
     if category_margin:
         text = "，".join(
             f"{item.get('category')}(毛利率{_fmt_pct(item.get('margin'))})"
@@ -317,7 +408,7 @@ def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
         )
         parts.append(f"### 分类毛利：{text}")
 
-    weekday_pattern = payload.get("weekdayPattern") or []
+    weekday_pattern = (payload.get("weekdayPattern") or []) if sales_available else []
     if weekday_pattern:
         text = "，".join(
             f"{item.get('weekday')}:{_fmt_money(item.get('revenue'))}"
@@ -325,7 +416,7 @@ def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
         )
         parts.append(f"### 周节律(各星期营收)：{text}")
 
-    efficiency = payload.get("efficiency") or {}
+    efficiency = (payload.get("efficiency") or {}) if sales_available else {}
     if efficiency:
         try:
             text = "，".join(
@@ -338,16 +429,16 @@ def build_context_from_payload(payload: Dict[str, Any] | None) -> str:
         except Exception:
             pass
 
-    slow_movers = payload.get("slowMovers") or []
+    slow_movers = (payload.get("slowMovers") or []) if sales_available else []
     if slow_movers:
         text = "，".join(str(item.get("name")) for item in slow_movers[:5])
         parts.append(f"### 滞销商品：{text}")
 
     result = "\n".join(parts)
-    if range_str and gen_at:
+    if cache_key is not None:
         if len(_CONTEXT_CACHE) >= _MAX_CONTEXT_CACHE:
             _CONTEXT_CACHE.pop(next(iter(_CONTEXT_CACHE)))
-        _CONTEXT_CACHE[(range_str, gen_at)] = result
+        _CONTEXT_CACHE[cache_key] = result
     return result
 
 
@@ -487,6 +578,8 @@ def _trim_payload(payload: Dict[str, Any], scope: str) -> Dict[str, Any]:
         out: Dict[str, Any] = {"meta": payload.get("meta", {})}
         if payload.get("kpis"):
             out["kpis"] = payload["kpis"]
+        if payload.get("metricQuality"):
+            out["metricQuality"] = payload["metricQuality"]
         for key, limit in (
             ("daily", 60),
             ("hourly", 24),
@@ -508,6 +601,7 @@ def _trim_payload(payload: Dict[str, Any], scope: str) -> Dict[str, Any]:
     summary_keys = [
         "meta",
         "kpis",
+        "metricQuality",
         "alerts",
         "daily",
         "topProducts",

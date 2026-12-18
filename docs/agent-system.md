@@ -134,6 +134,16 @@ effect without a restart.
 
 ## Context assembly
 
+The web client pins its displayed dashboard using `snapshotId` before
+sending the first attempt and any network retry. A bounded, process-local
+ledger retains only the inputs needed to build the assistant context, not raw
+POS rows. The digest includes the core metric quality states and available
+comparison dates and deltas. A missing/expired snapshot (including after a
+restart or a different replica) returns HTTP 409 and asks the user to refresh;
+an explicitly selected date never silently switches to the current month.
+Old clients may still send an exact date/range but do not get version pinning.
+
+
 `build_context_from_payload()` converts the dashboard JSON into a compact text
 snapshot containing:
 

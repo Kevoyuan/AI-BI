@@ -650,11 +650,11 @@ const AI = (() => {
     }
   }
 
-  async function streamAttempt(question, priorHistory, bubble) {
-    const payload = (win.DashboardState && win.DashboardState.payload) || null;
+  async function streamAttempt(question, priorHistory, bubble, payload) {
     const controller = new AbortController();
     const body = JSON.stringify({
       question,
+      snapshotId: payload?.snapshotId,
       range: (payload && payload.meta && payload.meta.range) || "",
       // The browser session is the source of truth. Do not also send a
       // thread_id: a server checkpointer would append these messages again.
@@ -675,6 +675,7 @@ const AI = (() => {
     if (!response.ok || !response.body) {
       const err = await response.json().catch(() => ({ error: "服务不可用" }));
       const error = new Error(err.error || "请求失败");
+      error.code = err.code;
       error.retryable = response.status === 408 || response.status === 429 || response.status >= 500;
       throw error;
     }
@@ -708,11 +709,16 @@ const AI = (() => {
       persistCurrent();
     }
 
+    const submittedPayload = win.DashboardState?.payload; // retries use the original visible version
     setScope();
     if (els.pageSuggestions) els.pageSuggestions.style.display = "none";
     if (els.drawerSuggestions) els.drawerSuggestions.style.display = "none";
 
     const bubble = appendMessage("assistant", "");
+    if (!submittedPayload?.snapshotId && !submittedPayload?.meta?.range) {
+      showRetry(bubble, t("看板数据尚未就绪，请先加载所选日期的数据。"), question);
+      return;
+    }
     setBusy(true);
     bubble.innerHTML = `<div class="ai-tool">${t("正在思考，通常需要几秒…")}</div>`;
 
@@ -724,7 +730,7 @@ const AI = (() => {
           bubble.innerHTML = `<div class="ai-tool">${t("连接稍慢，正在重试（2/2）…")}</div>`;
         }
         try {
-          result = await streamAttempt(question, history.slice(0, -1), bubble);
+          result = await streamAttempt(question, history.slice(0, -1), bubble, submittedPayload);
           break;
         } catch (error) {
           lastError = error;
@@ -733,7 +739,11 @@ const AI = (() => {
         }
       }
       if (!result) {
-        showRetry(bubble, `网络或解析错误：${lastError?.message || "请求失败"}`, question);
+        if (lastError?.code === "snapshot_expired" || lastError?.code === "invalid_range") {
+          renderChat(bubble, "⚠️ " + lastError.message, false);
+        } else {
+          showRetry(bubble, `网络或解析错误：${lastError?.message || "请求失败"}`, question);
+        }
         return;
       }
       if (result.full) renderChat(bubble, result.full, true);

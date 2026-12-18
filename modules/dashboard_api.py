@@ -5,6 +5,7 @@ JSON-ready dashboard aggregation for the direct web frontend.
 from __future__ import annotations
 
 import calendar
+import math
 import os
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -13,8 +14,11 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from modules.revenue_diagnosis import diagnose_revenue_change
 from modules.pospal_live_data import (
     LivePospalData,
+    STORE_TIMEZONE,
+    core_metric_quality,
     fetch_live_pospal_data,
     month_cache_age,
     month_cache_ttl,
@@ -110,19 +114,42 @@ def _month_span(start: date, end: date) -> Iterable[tuple[int, int]]:
 
 
 def _concat_live_data(parts: list[LivePospalData]) -> LivePospalData:
-    def _concat(frames: list[pd.DataFrame]) -> pd.DataFrame:
-        non_empty = [frame for frame in frames if not frame.empty]
-        if not non_empty:
-            return pd.DataFrame()
-        return pd.concat(non_empty, ignore_index=True)
+    def _concat(field: str) -> pd.DataFrame:
+        frames = []
+        for part in parts:
+            frame = getattr(part, field)
+            if frame.empty:
+                continue
+            if len(parts) > 1 and part.order_namespace and "流水号" in frame:
+                # The privacy map restarts in each month. Prefix its labels the same
+                # way in each report, retaining intra-bundle joins and multi-item orders.
+                frame = frame.copy()
+                frame["流水号"] = part.order_namespace + ":" + frame["流水号"].astype("string")
+            frames.append(frame)
+        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+    checks = [(part.order_namespace, core_metric_quality(part)) for part in parts]
+    quality = {}
+    for key in ("revenue", "orders", "loss"):
+        evidence = [
+            {**part_quality[key], **({"period": scope[4:]} if scope else {})}
+            for scope, part_quality in checks
+        ]
+        if not evidence:
+            continue
+        priority = {"empty": 0, "available": 1, "unverified": 2, "missing": 3, "invalid": 4}
+        worst = max(evidence, key=lambda check: priority.get(check["status"], 2))
+        quality[key] = {**worst, "periods": evidence}
 
     return LivePospalData(
-        sales=_concat([part.sales for part in parts]),
-        loss=_concat([part.loss for part in parts]),
-        cards=_concat([part.cards for part in parts]),
-        cards_detail=_concat([part.cards_detail for part in parts]),
-        sales_detail=_concat([part.sales_detail for part in parts]),
-        payments=_concat([part.payments for part in parts]),
+        sales=_concat("sales"),
+        loss=_concat("loss"),
+        cards=_concat("cards"),
+        cards_detail=_concat("cards_detail"),
+        sales_detail=_concat("sales_detail"),
+        payments=_concat("payments"),
+        metric_quality=quality,
+        data_sources=tuple(source for part in parts for source in part.data_sources),
     )
 
 
@@ -290,6 +317,7 @@ def build_dashboard_payload(
     *,
     weather: WeatherApiResult | None = None,
     stale: bool = False,
+    financial_params: Dict[str, float] | None = None,
 ) -> Dict[str, Any]:
     sales = _normalize_sales(live.sales)
     loss = live.loss.copy()
@@ -310,7 +338,8 @@ def build_dashboard_payload(
     payments = _filter_frame_by_query(payments, "日期", query)
     sales_payments = _subtract_recharges_from_payments(payments, cards_detail)
 
-    financial_params = _load_financial_parameters()
+    if financial_params is None:
+        financial_params = _load_financial_parameters()
     full_daily = None
     if not live.sales.empty:
         try:
@@ -331,6 +360,14 @@ def build_dashboard_payload(
             message="此数据路径未加载天气接口",
         )
     kpis = _build_kpis(sales, loss, cards, daily)
+    metric_quality = _selected_metric_quality(live, sales, loss, kpis["orders"])
+    verified = {
+        key: check["status"] in ("available", "empty")
+        for key, check in metric_quality.items()
+    }
+    reported_kpis = {**kpis, **{key: None for key, valid in verified.items() if not valid}}
+    if not verified["revenue"]:
+        reported_kpis["netProfit"] = None
     _, last_day = calendar.monthrange(query.year, query.month)
 
     def _safe(name: str, fn, default):
@@ -342,6 +379,27 @@ def build_dashboard_payload(
             logging.getLogger("dashboard").warning("builder %s failed: %s", name, exc)
             return default
 
+    kpi_deltas = _safe("kpiDeltas", lambda: _build_kpi_deltas(daily, full_daily, query, sales=sales), {})
+    for key in ("revenue", "orders", "avgTicket", "netProfit"):
+        if key in kpi_deltas and not verified["revenue" if key == "netProfit" else key]:
+            kpi_deltas[key] = {"delta": None, "trend": "unknown", "reason": "unverified_metric"}
+
+    comparison_metrics = kpi_deltas.pop("_period_values", None)
+    if not verified["revenue"] or not verified["orders"]:
+        diagnosis = diagnose_revenue_change(kpi_deltas.get("comparison"), None, reason="unverified_metric")
+    else:
+        reason = None
+        if comparison_metrics is None:
+            reason = kpi_deltas.get("revenue", {}).get("reason") or "comparison_unavailable"
+        diagnosis = diagnose_revenue_change(kpi_deltas.get("comparison"), comparison_metrics, reason=reason)
+
+    kinds = {source["kind"] for source in live.data_sources}
+    source_kind = next(iter(kinds)) if len(kinds) == 1 else "mixed" if kinds else "report_export"
+    source_label = {
+        "bundled_sample": "脱敏样本", "legacy_cache": "历史缓存",
+        "mixed": "混合来源",
+    }.get(source_kind, "银豹后台接口")
+
     return {
         "meta": {
             "year": query.year,
@@ -350,13 +408,19 @@ def build_dashboard_payload(
             "dateTo": query.date_to,
             "range": query.label(),
             "generatedAt": store_now().strftime("%Y-%m-%d %H:%M:%S"),
-            "source": "银豹后台接口",
+            "source": source_label,
+            "sourceKind": source_kind,
+            "dataSources": list(live.data_sources),
+            "currency": "CNY",
+            "storeTimezone": STORE_TIMEZONE.key,
             "weatherSource": weather.provider,
             "weatherStatus": weather.status,
             "dataStale": stale,
         },
-        "kpis": kpis,
-        "kpiDeltas": _safe("kpiDeltas", lambda: _build_kpi_deltas(daily, full_daily, query), {}),
+        "kpis": reported_kpis,
+        "metricQuality": metric_quality,
+        "kpiDeltas": kpi_deltas,
+        "revenueDiagnosis": diagnosis,
         "cumulative": _safe("cumulative", lambda: _build_cumulative(daily), {}),
         "daily": _records(daily),
         "hourly": _records(_safe("hourly", lambda: _hourly_sales(sales), pd.DataFrame())),
@@ -375,7 +439,9 @@ def build_dashboard_payload(
         "categoryMargin": _records(_category_margin(sales)),
         "cardNet": _records(_card_net_balance(cards)),
         "efficiency": _safe("efficiency", lambda: _build_efficiency(daily, financial_params), {}),
-        "alerts": _safe("alerts", lambda: _build_alerts(sales, daily, cards, kpis, financial_params), []),
+        "alerts": _safe(
+            "alerts", lambda: _build_alerts(sales, daily, cards, kpis, financial_params, verified=verified), []
+        ),
         # --- Analytics carried forward from the legacy dashboard ---
         "orderHeatmap": _records(_order_heatmap(sales)),
         "hourPeriod": _safe("hourPeriod", lambda: _hour_period(sales), {}),
@@ -563,6 +629,32 @@ def _load_financial_parameters() -> Dict[str, float]:
     return get_financial_parameters(load_financial_data())
 
 
+def _selected_metric_quality(
+    live: LivePospalData, sales: pd.DataFrame, loss: pd.DataFrame, orders: float,
+) -> Dict[str, Dict[str, Any]]:
+    quality = core_metric_quality(live)
+    for key, report_slice in (("loss", loss), ("revenue", sales), ("orders", sales)):
+        if report_slice.empty and quality[key]["status"] == "available":
+            # A present report with rows elsewhere does not show whether a
+            # date with no rows was closed, omitted, or genuinely made no sales.
+            quality[key].update(status="unverified", reason="no_rows_for_selected_period")
+    available = ("available", "empty")
+    for key in ("revenue", "orders"):
+        if quality[key]["status"] not in available:
+            quality["avgTicket"] = dict(quality[key], dependsOn=["revenue", "orders"])
+            break
+    else:
+        quality["avgTicket"] = {
+            "status": "available" if orders else "not_applicable",
+            "report": quality["revenue"]["report"],
+            "verification": quality["revenue"]["verification"],
+            "dependsOn": ["revenue", "orders"],
+        }
+        if not orders:
+            quality["avgTicket"]["reason"] = "no_orders"
+    return quality
+
+
 def _build_kpis(
     sales: pd.DataFrame,
     loss: pd.DataFrame,
@@ -669,102 +761,121 @@ def _build_kpi_deltas(
     daily: pd.DataFrame,
     full_daily: pd.DataFrame | None = None,
     query: "DashboardQuery | None" = None,
+    *,
+    sales: pd.DataFrame | None = None,
 ) -> Dict[str, Any]:
-    """Compute KPI deltas.
+    """Compare equal calendar spans over completed days; missing rows are not zeros."""
+    fields = {"revenue": "实收金额", "orders": "订单笔数", "netProfit": "净利润估算"}
+    metrics = ("revenue", "orders", "avgTicket", "netProfit")
 
-    - For single-day queries (e.g. today, yesterday, or a picked day), compares against the previous day (Day-on-Day / DoD).
-    - For multi-day queries, compares the second half vs first half of the selected range.
-    """
-    if daily.empty:
+    def unavailable(reason: str) -> Dict[str, Any]:
+        return {"delta": None, "trend": "unknown", "reason": reason}
+
+    def unavailable_all(reason: str) -> Dict[str, Any]:
+        return {key: unavailable(reason) for key in metrics}
+
+    def values(frame: pd.DataFrame, distinct_orders: int | None = None) -> Dict[str, float | None]:
+        result: Dict[str, float | None] = {}
+        for key, col in fields.items():
+            numeric = pd.to_numeric(frame[col], errors="coerce") if col in frame else None
+            total = numeric.sum(min_count=len(frame)) if numeric is not None else float("nan")
+            result[key] = float(total) if math.isfinite(total) else None
+        if distinct_orders is not None:
+            result["orders"] = float(distinct_orders)
+        revenue, orders = result["revenue"], result["orders"]
+        result["avgTicket"] = revenue / orders if revenue is not None and orders is not None and orders > 0 else None
+        return result
+
+    def change(previous: float | None, current: float | None) -> Dict[str, Any]:
+        if previous is None or current is None:
+            return unavailable("missing_metric")
+        if previous == 0:
+            return unavailable("zero_baseline")
+        # A loss shrinking from -100 to -50 is a +50% change, not a decline.
+        delta = (current - previous) / abs(previous)
+        trend = "up" if delta > 0.005 else "down" if delta < -0.005 else "flat"
+        return {"delta": delta, "trend": trend}
+
+    def compare(meta, previous, current):
+        # Expose the exact inputs used by the deltas to the diagnostic builder.
+        # The private field is removed before serializing dashboard kpiDeltas.
+        return {
+            **meta,
+            "_period_values": {"baseline": previous, "current": current},
+            **{key: change(previous[key], current[key]) for key in metrics},
+        }
+
+    def range_metadata(start: date, end: date) -> Dict[str, str]:
+        return {"dateFrom": start.isoformat(), "dateTo": end.isoformat()}
+
+    dates = daily["日期"].astype(str) if "日期" in daily else pd.Series(dtype=str)
+    today = store_today() if query is not None else None
+    if query is not None:
+        start, end = _parse_query_date(query.date_from), _parse_query_date(query.date_to)
+        if start is None or end is None:
+            start = date(query.year, query.month, 1)
+            end = date(query.year, query.month, calendar.monthrange(query.year, query.month)[1])
+    elif not dates.empty:
+        start, end = _parse_query_date(dates.min()), _parse_query_date(dates.max())
+    else:
         return {}
 
-    def _trend(d: float) -> str:
-        if d > 0.005:
-            return "up"
-        if d < -0.005:
-            return "down"
-        return "flat"
-
-    # 单日环比 (Day-on-Day, DoD)
-    is_single_day = (query and query.date_from and query.date_to and query.date_from == query.date_to) or len(daily) == 1
-    if is_single_day:
-        target_date = str(daily.iloc[0].get("日期", ""))
-        prev_row = None
-        prev_date_str = ""
-        if target_date and full_daily is not None and not full_daily.empty:
-            try:
-                target_dt = pd.to_datetime(target_date)
-                prev_date_str = (target_dt - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-                match = full_daily[full_daily["日期"].astype(str) == prev_date_str]
-                if not match.empty:
-                    prev_row = match.iloc[0]
-            except Exception:
-                pass
-
-        if prev_row is not None:
-            today_row = daily.iloc[0]
-
-            def _dod_delta(field: str) -> float:
-                a = float(prev_row.get(field, 0.0)) if field in prev_row else 0.0
-                b = float(today_row.get(field, 0.0)) if field in today_row else 0.0
-                if a == 0:
-                    return 0.0 if b == 0 else 1.0
-                return (b - a) / a
-
-            rev_d = _dod_delta("实收金额")
-            ord_d = _dod_delta("订单笔数")
-            avg_d = _dod_delta("客单价")
-            prf_d = _dod_delta("净利润估算")
-
-            return {
-                "basis": "yesterday",
-                "basisDate": prev_date_str,
-                "revenue": {"delta": rev_d, "trend": _trend(rev_d)},
-                "orders": {"delta": ord_d, "trend": _trend(ord_d)},
-                "avgTicket": {"delta": avg_d, "trend": _trend(avg_d)},
-                "netProfit": {"delta": prf_d, "trend": _trend(prf_d)},
-            }
-        else:
-            return {
-                "basis": "single_day_no_prev",
-                "revenue": {"delta": 0, "trend": "flat"},
-                "orders": {"delta": 0, "trend": "flat"},
-                "avgTicket": {"delta": 0, "trend": "flat"},
-                "netProfit": {"delta": 0, "trend": "flat"},
-            }
-
-    # 多天：前半程 vs 后半程对比
-    half = len(daily) // 2
-    if half == 0:
-        return {
-            "basis": "flat",
-            "revenue": {"delta": 0, "trend": "flat"},
-            "orders": {"delta": 0, "trend": "flat"},
-            "avgTicket": {"delta": 0, "trend": "flat"},
-            "netProfit": {"delta": 0, "trend": "flat"},
+    if start == end:
+        previous_day = start - timedelta(days=1)
+        baseline_date = previous_day.isoformat()
+        comparison = {
+            "baseline": range_metadata(previous_day, previous_day),
+            "current": range_metadata(start, start),
         }
-    first = daily.iloc[:half]
-    second = daily.iloc[half:]
+        meta = {"basis": "yesterday", "basisDate": baseline_date, "comparison": comparison}
+        if today is not None and start >= today:
+            reason = "unclosed_day" if start == today else "future_day"
+            return {**meta, **unavailable_all(reason)}
+        selected = daily.loc[dates.eq(start.isoformat())] if not dates.empty else daily
+        if selected.empty:
+            return {**meta, **unavailable_all("missing_current_day")}
+        if full_daily is None or "日期" not in full_daily:
+            earlier = pd.DataFrame()
+        else:
+            earlier = full_daily.loc[full_daily["日期"].astype(str).eq(baseline_date)]
+        if earlier.empty:
+            return {**meta, "basis": "single_day_no_prev", **unavailable_all("missing_previous_day")}
+        previous, current = values(earlier), values(selected)
+        return compare(meta, previous, current)
 
-    def _delta(field: str) -> float:
-        a = first[field].sum() if field in first.columns else 0
-        b = second[field].sum() if field in second.columns else 0
-        if a == 0:
-            return 0
-        return (b - a) / a
-
-    rev_d = _delta("实收金额")
-    ord_d = _delta("订单笔数")
-    avg_d = _delta("客单价")
-    prf_d = _delta("净利润估算")
-
-    return {
-        "basis": "half_period",
-        "revenue": {"delta": rev_d, "trend": _trend(rev_d)},
-        "orders": {"delta": ord_d, "trend": _trend(ord_d)},
-        "avgTicket": {"delta": avg_d, "trend": _trend(avg_d)},
-        "netProfit": {"delta": prf_d, "trend": _trend(prf_d)},
+    if today is not None:
+        end = min(end, today - timedelta(days=1))
+    half = ((end - start).days + 1) // 2
+    if half <= 0:
+        return {"basis": "half_period", **unavailable_all("not_enough_completed_days")}
+    # Keep both ends of the window; for an odd number of days, leave the central day out.
+    first_end, last_start = start + timedelta(days=half - 1), end - timedelta(days=half - 1)
+    comparison = {
+        "baseline": range_metadata(start, first_end),
+        "current": range_metadata(last_start, end),
     }
+    meta = {"basis": "half_period", "comparison": comparison}
+
+    sales_dates = (
+        sales["日期"].astype(str)
+        if sales is not None and "日期" in sales and "流水号" in sales
+        else None
+    )
+
+    def period_values(period: Dict[str, str]) -> Dict[str, float | None] | None:
+        lower, upper = period["dateFrom"], period["dateTo"]
+        mask = dates.between(lower, upper)
+        if dates.loc[mask].nunique() != half:
+            return None
+        distinct_orders = None
+        if sales_dates is not None:
+            distinct_orders = sales.loc[sales_dates.between(lower, upper), "流水号"].nunique()
+        return values(daily.loc[mask], distinct_orders)
+
+    previous, current = period_values(comparison["baseline"]), period_values(comparison["current"])
+    if previous is None or current is None:
+        return {**meta, **unavailable_all("incomplete_period")}
+    return compare(meta, previous, current)
 
 
 def _weekday_pattern(sales: pd.DataFrame) -> pd.DataFrame:
@@ -911,10 +1022,13 @@ def _build_alerts(
     cards: pd.DataFrame,
     kpis: Dict[str, float],
     params: Dict[str, float],
+    *,
+    verified: Dict[str, bool] | None = None,
 ) -> List[Dict[str, str]]:
-    """Heuristic alerts: severe loss day, loss-day streak, low-margin category, low traffic, high balance growth."""
+    """Heuristic alerts that require verified metrics rather than parser fallbacks."""
+    valid = verified if verified is not None else {"loss": True, "revenue": True, "orders": True}
     alerts: List[Dict[str, str]] = []
-    if not daily.empty and "报损率" in daily.columns:
+    if valid["loss"] and not daily.empty and "报损率" in daily.columns:
         loss_rate = pd.to_numeric(daily["报损率"], errors="coerce").fillna(0)
         mean = loss_rate.mean()
         std = loss_rate.std() or 0.01
@@ -933,20 +1047,20 @@ def _build_alerts(
                 "detail": f"本月有 {(loss_rate > 0.06).sum()} 天报损率超过 6%，请检查库存与生产流程。",
             })
 
-    if kpis.get("netProfit", 0) < 0:
+    if valid["revenue"] and kpis.get("netProfit", 0) < 0:
         alerts.append({
             "level": "critical",
             "title": "本月净利润为负",
             "detail": f"估算净亏损 {money(kpis['netProfit'])}，建议复盘成本结构与定价。",
         })
-    elif kpis.get("netProfit", 0) < kpis.get("revenue", 1) * 0.05:
+    elif valid["revenue"] and kpis.get("netProfit", 0) < kpis.get("revenue", 1) * 0.05:
         alerts.append({
             "level": "warn",
             "title": "净利润率偏低",
             "detail": "净利润率不足 5%，留意高损耗与折扣让利。",
         })
 
-    if not daily.empty and kpis.get("orders", 0) > 0 and len(daily) > 0:
+    if valid["orders"] and not daily.empty and kpis.get("orders", 0) > 0:
         avg_orders = kpis["orders"] / len(daily)
         if avg_orders < 30:
             alerts.append({
@@ -1777,7 +1891,7 @@ def _split_ticket_modes(sales: pd.DataFrame, sales_detail: pd.DataFrame) -> tupl
     if "明细标签" not in by_order.columns:
         by_order["明细标签"] = ""
 
-    text = (by_order["来源"].fillna("").astype(str) + " " + by_order["明细标签"].fillna("").astype(str))
+    text = (by_order["来源"].astype("string").fillna("") + " " + by_order["明细标签"].astype("string").fillna(""))
     takeaway = text.str.contains("外卖|美团|饿了么|抖音|小程序|外带|打包|自提", regex=True, na=False)
     dine_in = text.str.contains("堂食|店内|门店", regex=True, na=False) & ~takeaway
     other = ~(takeaway | dine_in)

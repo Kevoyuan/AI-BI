@@ -65,7 +65,92 @@ def test_build_context_compresses_payload():
     assert "2026-08" in ctx
     assert "净利润为负" in ctx
     assert "可颂" in ctx
-    assert "¥12.35万" in ctx  # money formatting
+    assert "实收金额=¥123,456.00" in ctx
+
+
+def test_context_uses_dashboard_kpi_names_and_formats_by_unit():
+    from modules.dashboard_api import _build_kpis
+    import pandas as pd
+
+    sales = pd.DataFrame({"实收金额": [30.26, 18], "流水号": ["x", "y"]})
+    cards = pd.DataFrame({"充值总金额": [96.50]})
+    daily = pd.DataFrame({"净利润估算": [3.62]})
+    payload = {
+        "kpis": _build_kpis(sales, pd.DataFrame(), cards, daily),
+        "cumulative": {"实收金额累计": 48.26, "总净利润率": 7.50259},
+    }
+    ctx = ai.build_context_from_payload(payload)
+    assert "实收金额=¥48.26" in ctx
+    assert "订单数=2 笔" in ctx
+    assert "客单价=¥24.13" in ctx
+    assert "充值金额=¥96.50" in ctx
+    assert "净利润率(估算)=7.5%" in ctx
+
+
+def test_context_preserves_zero_canonical_values_and_legacy_ratio():
+    ctx = ai.build_context_from_payload({
+        "kpis": {
+            "orders": 7109, "avgTicket": 0, "ticket": 88,
+            "cardRecharge": 0, "recharge": 100, "netProfitRate": -0.02,
+        },
+    })
+    for expected in ("订单数=7,109 笔", "客单价=¥0.00", "充值金额=¥0.00", "净利润率(估算)=-2.0%"):
+        assert expected in ctx
+    assert "订单数=¥" not in ctx
+
+
+def test_context_omits_undefined_margin_and_retains_legacy_fields():
+    ctx = ai.build_context_from_payload({
+        "kpis": {"revenue": 0, "ticket": 12, "recharge": 1.25, "netProfitRate": 0},
+        "cumulative": {"实收金额累计": 0, "总净利润率": 0},
+    })
+    assert "客单价=¥12.00" in ctx
+    assert "充值金额=¥1.25" in ctx
+    assert "净利润率" not in ctx
+
+
+def test_context_marks_unavailable_metrics_and_distinguishes_confirmed_zero():
+    payload = {
+        "kpis": {"revenue": 0, "orders": 0, "avgTicket": 0, "loss": 0, "netProfit": -100},
+        "metricQuality": {
+            "revenue": {"status": "invalid"}, "orders": {"status": "missing"},
+            "avgTicket": {"status": "not_applicable"}, "loss": {"status": "empty"},
+        },
+    }
+    text = ai.build_context_from_payload(payload)
+    assert "实收金额=不可用（数据异常）" in text
+    assert "订单数=不可用（缺少报表）" in text
+    assert "客单价=不可用（不适用）" in text
+    assert "报损金额=¥0.00" in text
+    assert "净利润(估算)" not in text
+
+
+def test_context_includes_server_comparison_dates_and_does_not_infer_missing_delta():
+    text = ai.build_context_from_payload({
+        "kpis": {"revenue": 123, "avgTicket": 41},
+        "kpiDeltas": {
+            "comparison": {
+                "baseline": {"dateFrom": "2026-07-01", "dateTo": "2026-07-15"},
+                "current": {"dateFrom": "2026-07-17", "dateTo": "2026-07-31"},
+            },
+            "revenue": {"delta": 0.125, "trend": "up"},
+            "avgTicket": {"delta": None, "trend": "unknown"},
+        },
+    })
+    for expected in ("2026-07-01", "2026-07-15", "2026-07-17", "2026-07-31", "实收金额=+12.50%", "客单价=暂无可比数据"):
+        assert expected in text
+
+
+def test_context_cache_isolates_two_snapshots_of_the_same_range_and_second():
+    def payload(snapshot_id, revenue):
+        return {
+            "meta": {"range": "2026-07", "generatedAt": "2026-08-01 11:00:00", "snapshotId": snapshot_id},
+            "kpis": {"revenue": revenue},
+        }
+    first = ai.build_context_from_payload(payload("snap-a", 100))
+    second = ai.build_context_from_payload(payload("snap-b", 200))
+    assert "¥100.00" in first
+    assert "¥200.00" in second
 
 
 def test_build_context_handles_empty():

@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
 
 from modules import ai_jobs
+from modules.dashboard_snapshots import SnapshotLedger
 from modules.dashboard_api import DashboardQuery
 from modules.dashboard_cache import (
     BUILDING,
@@ -43,6 +44,8 @@ from modules.dashboard_cache import (
 
 logger = logging.getLogger("dashboard")
 
+
+DASHBOARD_SNAPSHOTS = SnapshotLedger()
 
 STATIC_DIR = ROOT / "web_dashboard"
 
@@ -109,6 +112,12 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/ai/result":
             self._handle_ai_result(parsed.query)
+            return
+        if parsed.path == "/api/dashboard/diagnosis":
+            self._handle_revenue_diagnosis(parsed.query)
+            return
+        if parsed.path == "/api/dashboard/sample":
+            self._handle_sample_dashboard()
             return
         if parsed.path == "/api/dashboard":
             self._handle_dashboard_api(parsed.query)
@@ -180,30 +189,52 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return None
 
-        context = None
-        try:
-            query = _query_from_range(body.get("range") or "")
-            if query is not None:
-                try:
-                    context = build_context_from_payload(
-                        _get_cached_payload(query, refresh=False)
-                    )
-                except Exception as exc:
-                    logger.warning("服务端 AI 上下文构建失败(按 range): %s", exc)
-            if context is None and payload:
-                context = build_context_from_payload(payload)
-            if context is None:
-                try:
-                    context = build_context_from_payload(
-                        _get_cached_payload(DashboardQuery.current(), refresh=False)
-                    )
-                except Exception as exc:
-                    logger.warning("服务端 AI 上下文构建失败(默认): %s", exc)
-        except Exception as exc:
-            logger.warning("构建 AI 上下文失败: %s", exc)
+        label = body.get("range") or ""
+        query = _query_from_range(label)
+        if label and query is None:
+            self._send_json({"error": "所选日期范围无效，请刷新看板", "code": "invalid_range"}, status=422)
+            return None
 
-        if context is None:
-            context = "（暂无看板数据，请先加载经营数据）"
+        def unavailable():
+            self._send_json({"error": "所选看板数据已失效，请刷新看板后重新提问",
+                             "code": "snapshot_expired"}, status=409)
+
+        if "snapshotId" in body:
+            source = DASHBOARD_SNAPSHOTS.read(body["snapshotId"])
+            if source is None or (query and (source.get("meta") or {}).get("range") != query.label()):
+                unavailable()
+                return None
+        elif query is not None:
+            # Older clients sent a range, sometimes also a small dashboard payload.
+            # Honor that range, even if it is not warm; never substitute this month.
+            try:
+                source = _get_cached_payload(query, refresh=False)
+            except RuntimeError:
+                source = payload
+            source_meta = source.get("meta") if isinstance(source, dict) else None
+            if not isinstance(source_meta, dict) or source_meta.get("range") != query.label():
+                unavailable()
+                return None
+        elif isinstance(payload, dict) and payload:
+            source = payload
+        else:
+            try:
+                source = _get_cached_payload(DashboardQuery.current(), refresh=False)
+            except RuntimeError:
+                source = {}
+
+        # Legacy browser-provided payloads lack server-attested identity.
+        # Do not let them spoof a snapshot or supply a computed diagnosis.
+        if source and isinstance(source.get("meta"), dict) and "snapshotId" not in body:
+            source = {**source, "meta": {k: v for k, v in source["meta"].items()
+                                         if k not in ("generatedAt", "snapshotId")}}
+            source.pop("revenueDiagnosis", None)
+        try:
+            context = build_context_from_payload(source)
+        except Exception:
+            logger.exception("构建 AI 上下文失败")
+            self._send_json({"error": "经营数据无法解析，请刷新看板后重试"}, status=503)
+            return None
 
         thread_id = None if history else body.get("thread_id")
         return question, context, history, thread_id, stream_answer
@@ -379,6 +410,33 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         self._send_json(snapshot)
 
+    def _handle_revenue_diagnosis(self, query_string: str) -> None:
+        snapshot_id = parse_qs(query_string).get("snapshotId", [""])[0]
+        if not snapshot_id:
+            self._send_json({"error": "snapshotId is required"}, status=400)
+            return
+        source = DASHBOARD_SNAPSHOTS.read(snapshot_id)
+        if source is None:
+            self._send_json({"error": "所选看板数据已失效，请刷新看板",
+                             "code": "snapshot_expired"}, status=409)
+            return
+        diagnosis = source.get("revenueDiagnosis")
+        if diagnosis is None:
+            from modules.revenue_diagnosis import diagnose_revenue_change
+            diagnosis = diagnose_revenue_change(None, None, reason="comparison_unavailable")
+        self._send_json({**diagnosis, "snapshotId": snapshot_id})
+
+    def _handle_sample_dashboard(self) -> None:
+        try:
+            from modules.demo_dashboard import get_sample_dashboard
+            payload = dict(get_sample_dashboard())
+            payload["snapshotId"] = DASHBOARD_SNAPSHOTS.remember(payload)
+        except Exception:
+            logger.exception("bundled sample dashboard unavailable")
+            self._send_json({"error": "脱敏样本暂不可用"}, status=503)
+            return
+        self._send_json(payload)
+
     def _handle_dashboard_api(self, query_string: str) -> None:
         query = parse_qs(query_string)
         current = DashboardQuery.current()
@@ -466,6 +524,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
             )
             return
 
+        payload["snapshotId"] = DASHBOARD_SNAPSHOTS.remember(payload)
         payload["cacheState"] = state
         if compact:
             payload.pop("raw", None)
@@ -530,8 +589,8 @@ def _first_param(query: dict[str, list[str]], *keys: str) -> str | None:
 def _query_from_range(range_str: str) -> DashboardQuery | None:
     """Parse a dashboard ``meta.range`` label back into a DashboardQuery.
 
-    Accepts presets, ``YYYY-MM``, and ``d1 → d2`` / ``d1 至 d2`` ranges.
-    Returns None when unparseable so callers can fall back.
+    Accepts presets, calendar months, single days, and closed date ranges.
+    Invalid dates and reversed ranges return None.
     """
     if not range_str:
         return None
@@ -548,17 +607,20 @@ def _query_from_range(range_str: str) -> DashboardQuery | None:
     ):
         return DashboardQuery.from_preset(label)
     m = re.fullmatch(r"(\d{4})-(\d{2})", label)
-    if m:
-        return DashboardQuery(year=int(m.group(1)), month=int(m.group(2)))
-    m = re.fullmatch(
-        r"(\d{4}-\d{2}-\d{2})\s*(?:→|至|~|-)\s*(\d{4}-\d{2}-\d{2})", label
-    )
-    if m:
-        d1, d2 = m.group(1), m.group(2)
-        start = date.fromisoformat(d1)
-        return DashboardQuery(
-            year=start.year, month=start.month, date_from=d1, date_to=d2
+    try:
+        if m:
+            start = date(int(m[1]), int(m[2]), 1)
+            return DashboardQuery(year=start.year, month=start.month)
+        m = re.fullmatch(
+            r"(\d{4}-\d{2}-\d{2})(?:\s*(?:→|至|~|-)\s*(\d{4}-\d{2}-\d{2}))?", label
         )
+        if m:
+            start, end = date.fromisoformat(m[1]), date.fromisoformat(m[2] or m[1])
+            if start <= end:
+                return DashboardQuery(year=start.year, month=start.month,
+                                      date_from=start.isoformat(), date_to=end.isoformat())
+    except ValueError:
+        pass
     return None
 
 
