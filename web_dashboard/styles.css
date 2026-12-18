@@ -5903,6 +5903,14 @@ input[type="date"] {
 .diagnosis-drivers dd { margin: 4px 0 0; font-family: var(--mono); overflow-wrap: anywhere; }
 .revenue-diagnosis summary { cursor: pointer; color: var(--gold-soft); }
 .diagnosis-table-wrap { overflow-x: auto; margin-block: 10px; }
-.diagnosis-table { border-collapse: collapse; width: 100%; font-size: .86rem; }
-.diagnosis-table th, .diagnosis-table td { text-align: start; padding: 7px; border-bottom: 1px solid var(--line-soft); }
-.diagnosis-table small { display: block; font-weight: normal; }
+/* Evidence must stay legible: let dates wrap and use the local scroller if needed. */
+.diagnosis-table { border-collapse: collapse; width: 100%; table-layout: auto; font-size: .86rem; }
+.diagnosis-table th, .diagnosis-table td {
+  text-align: start;
+  padding: 7px;
+  border-bottom: 1px solid var(--line-soft);
+  overflow: visible;
+  text-overflow: clip;
+}
+.diagnosis-table th { white-space: normal; }
+.diagnosis-table small { display: block; min-width: 10ch; font-weight: normal; letter-spacing: normal; }
