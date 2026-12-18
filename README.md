@@ -21,11 +21,11 @@ python web_dashboard_server.py --host 127.0.0.1 --port 8600 --no-prewarm
 
 On Windows PowerShell, use `py -3.11 -m venv .venv` and `.\.venv\Scripts\Activate.ps1` for the two environment commands. The other steps are the same.
 
-1. Open [localhost:8600](http://127.0.0.1:8600). Choose **EN** in the sidebar if you want English labels.
-2. In the sidebar, select **2026** and **July**, leave the custom dates blank, then click **Refresh API data** (`刷新接口数据`). If the first request is still preparing the data, wait a moment and click again.
-3. Start with **Overview** for sales and order trends, then open **Products** to see what sold. Some tabs, including write-offs, are empty in the sample.
+1. Open the [July sample directly](http://127.0.0.1:8600/?demo=1), or click **Try sample data** on the home page.
+2. In **What moved net sales?**, see how much of the change tracks order count versus average order value. Expand **Check the dates and calculation** to verify both periods and the arithmetic.
+3. Switch languages in the sidebar. Stop the local server with **Ctrl+C**.
 
-The initial view asks for the **current month**, which may not have sample data. The bundled sample contains sales for **June, July, and August 2026**; July is the most complete example. For a direct check, [open the July dashboard API response](http://127.0.0.1:8600/api/dashboard?year=2026&month=7). Stop the local server with **Ctrl+C**.
+The sample uses bundled July 2026 reports and fixed example cost assumptions. It never uses your live POS cache or connects to a model. A missing write-off report remains unverified, not zero. The [sample API](http://127.0.0.1:8600/api/dashboard/sample) returns the dashboard and the ID used to request the same comparison.
 
 ## Ask the AI assistant (optional)
 
@@ -52,6 +52,7 @@ AI-BI is a public showcase adapted from a privately deployed retail system. The 
 
 [![Architecture overview: the same reports feed the dashboard and the optional AI assistant.](docs/images/system_architecture.svg)](docs/images/system_architecture.svg)
 
+- [Offline retail evaluation](evals/README.md): 15 independently specified cases for the data pipeline and deterministic diagnosis; not a model score. Run `python -m evals.retail`.
 - [Architecture and deployment options](docs/architecture.md) · [Why the system works this way](docs/decisions.md)
 - [Dashboard](docs/WEB_DASHBOARD.md) · [AI assistant](docs/agent-system.md) · [Data pipeline](docs/data-pipeline.md)
 - [WeChat integration reference](miniprogram/README.md): a client example, not a complete runnable mini program. The Vercel entry supports the dashboard, not AI chat.

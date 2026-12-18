@@ -9,7 +9,10 @@ const state = {
   activeTab: "overview",
   activeRaw: "sales",
   activePreset: "month",
+  sampleMode: false,
 };
+
+let dashboardRequest = 0;
 
 // Exposed for the AI assistant module (modules/ai.js) to read the live payload.
 window.DashboardState = state;
@@ -18,6 +21,7 @@ const t = (value) => (window.I18n && typeof window.I18n.t === "function" ? windo
 
 window.addEventListener("languagechange", () => {
   if (state.payload) render(state.payload);
+  if (state.revenueDiagnosis) renderRevenueDiagnosis(state.revenueDiagnosis);
 });
 
 const numberFmt = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
@@ -238,6 +242,8 @@ const els = {
   lossReasonTable: document.querySelector("#loss-reason-table"),
   // Operations Upgrades
   execSummary: document.querySelector("#exec-summary"),
+  diagnosis: document.querySelector("#revenue-diagnosis"),
+  sample: document.querySelector("#sample-demo"),
   daypartingCards: document.querySelector("#dayparting-cards"),
   productBcgChart: document.querySelector("#product-bcg-chart"),
 };
@@ -442,8 +448,13 @@ async function init() {
     // Form submit switches to manual year/month or custom date-range mode.
     // Uses the in-memory cache (no force_refresh) — clicking "本月" then
     // "今日" should feel instant, not trigger another xlsx download.
+    setSampleMode(false);
     state.activePreset = "";
     document.querySelectorAll(".preset").forEach((p) => { p.classList.remove("active"); p.setAttribute("aria-selected", "false"); });
+    loadDashboard();
+  });
+  els.sample?.addEventListener("click", () => {
+    setSampleMode(!state.sampleMode);
     loadDashboard();
   });
   els.downloadJson.addEventListener("click", downloadJson);
@@ -454,7 +465,8 @@ async function init() {
   document.querySelectorAll(".preset").forEach((btn) => {
     btn.addEventListener("click", () => {
       const preset = btn.dataset.preset;
-      if (state.activePreset === preset) return;
+      if (state.activePreset === preset && !state.sampleMode) return;
+      setSampleMode(false);
       state.activePreset = preset;
       els.dateFrom.value = "";
       els.dateTo.value = "";
@@ -553,7 +565,22 @@ async function init() {
   // Relative "updated X ago" timer
   setInterval(updateRelativeTime, 30 * 1000);
 
+  setSampleMode(new URLSearchParams(window.location?.search || "").get("demo") === "1");
   loadDashboard();
+}
+
+function setSampleMode(enabled) {
+  state.sampleMode = enabled;
+  if (els.sample) {
+    els.sample.setAttribute("aria-pressed", String(enabled));
+    els.sample.textContent = t(enabled ? "退出样本演示" : "试用脱敏样本");
+  }
+  if (window.location && window.history) {
+    const url = new URL(window.location.href);
+    if (enabled) url.searchParams.set("demo", "1");
+    else url.searchParams.delete("demo");
+    if (url.href !== window.location.href) window.history.replaceState(null, "", url);
+  }
 }
 
 function updateLiveTime() {
@@ -606,6 +633,9 @@ function switchRaw(name) {
 }
 
 async function loadDashboard(refresh = false) {
+  const request = ++dashboardRequest;
+  state.payload = null;
+  state.revenueDiagnosis = null;
   setLoading(true);
   try {
     const params = new URLSearchParams();
@@ -620,27 +650,125 @@ async function loadDashboard(refresh = false) {
       params.set("year", els.year.value);
       params.set("month", els.month.value);
     }
-    if (refresh) params.set("refresh", "1");
-    const response = await fetch(`/api/dashboard?${params.toString()}`);
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || "接口返回失败");
+    const endpoint = state.sampleMode ? "/api/dashboard/sample" : `/api/dashboard?${params}`;
+    let data;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const url = refresh && !state.sampleMode && attempt === 0 ? `${endpoint}&refresh=1` : endpoint;
+      const response = await fetch(url);
+      const body = await response.json();
+      if (request !== dashboardRequest) return;
+      if (response.status === 202) {
+        setStatus("正在加载", "报表正在准备，稍后自动重试。");
+        if (attempt === 4) throw new Error(t("报表仍在准备，请稍后刷新。"));
+        await new Promise(resolve => setTimeout(resolve, 1200));
+        if (request !== dashboardRequest) return;
+        continue;
+      }
+      if (!response.ok || !body.meta || !body.kpis) throw new Error(body.error || t("接口返回失败"));
+      data = body;
+      break;
+    }
     state.payload = data;
     setLoading(false);
     render(data);
     requestAnimationFrame(resizeAllCharts);
     setTimeout(resizeAllCharts, 60);
     setTimeout(resizeAllCharts, 250);
-    setStatus(
-      refresh ? "额度保护刷新完成" : "接口已同步",
-      refresh
-        ? `${data.meta.source} · 缓存优先，当前月最多每 6 小时重新拉取一次`
-        : `${data.meta.source} · ${data.meta.generatedAt}`,
-    );
+    const title = data.meta.sourceKind === "bundled_sample"
+      ? "正在查看脱敏样本"
+      : (data.cacheState === "stale" || data.meta.dataStale ? "正在显示缓存数据" : "接口已同步");
+    setStatus(title, `${t(data.meta.source)} · ${data.meta.generatedAt}`);
+    loadRevenueDiagnosis(data.snapshotId);
   } catch (error) {
+    if (request !== dashboardRequest) return;
+    state.payload = null;
+    setLoading(false);
     showError(error.message);
     setStatus("加载失败", error.message);
-    setLoading(false);
   }
+}
+
+async function loadRevenueDiagnosis(snapshotId) {
+  if (!els.diagnosis) return;
+  if (!snapshotId) {
+    els.diagnosis.innerHTML = "";
+    return;
+  }
+  renderRevenueDiagnosis({ status: "loading" });
+  try {
+    const response = await fetch(`/api/dashboard/diagnosis?snapshotId=${encodeURIComponent(snapshotId)}`);
+    const report = await response.json();
+    if (state.payload?.snapshotId !== snapshotId) return;
+    if (!response.ok) {
+      state.revenueDiagnosis = { status: "unavailable", reason: response.status === 409 ? "snapshot_expired" : "request_failed" };
+    } else {
+      state.revenueDiagnosis = report.snapshotId === snapshotId
+        ? report : { status: "unavailable", reason: "snapshot_expired" };
+    }
+  } catch {
+    if (state.payload?.snapshotId !== snapshotId) return;
+    state.revenueDiagnosis = { status: "unavailable", reason: "request_failed" };
+  }
+  renderRevenueDiagnosis(state.revenueDiagnosis);
+}
+
+function renderRevenueDiagnosis(report) {
+  if (!els.diagnosis) return;
+  const txt = (key) => escapeHtml(t(key));
+  const title = `<h3>${txt("实收变化诊断")}</h3>`;
+  if (report.status !== "ready") {
+    const message = {
+      snapshot_expired: "数据版本已过期，请刷新看板。",
+      request_failed: "诊断暂时不可用。",
+      no_orders: "至少有一段没有订单，不能拆分实收变化。",
+      zero_orders: "至少有一段没有订单，不能拆分实收变化。",
+      unverified_metric: "实收或订单数据未核验，不能拆分实收变化。",
+    }[report.reason] || (report.status === "loading" ? "正在核算等长时段…" : "暂无可比数据");
+    els.diagnosis.innerHTML = `${title}<p class="diagnosis-muted">${txt(message)}</p>`;
+    return;
+  }
+  const locale = window.I18n?.language === "en" ? "en" : "zh-CN";
+  const amount = new Intl.NumberFormat(locale, {
+    style: "currency", currency: "CNY",
+    minimumFractionDigits: 2, maximumFractionDigits: 2,
+  });
+  const units = new Intl.NumberFormat(locale, { maximumFractionDigits: 0 });
+  const money = (value, signed = false) => Number.isFinite(value)
+    ? escapeHtml((signed && value > 0 ? "+" : "") + amount.format(value)) : "—";
+  const count = (value) => Number.isFinite(value) ? escapeHtml(units.format(value)) : "—";
+  const comparison = report.comparison || {};
+  const metrics = report.metrics || {};
+  const drivers = report.drivers || {};
+  const headline = {
+    orders: "实收变化主要来自订单量变化",
+    avgTicket: "实收变化主要来自客单价变化",
+    balanced: "订单量与客单价贡献相近",
+  }[drivers.primary] || "订单量与客单价的贡献";
+  const span = (range) => `${escapeHtml(range?.dateFrom || "—")} – ${escapeHtml(range?.dateTo || "—")}`;
+  const line = (label, period, metric) => `<tr>
+    <th scope="row">${txt(label)}<small>${span(period)}</small></th>
+    <td>${money(metric?.revenue)}</td><td>${count(metric?.orders)}</td><td>${money(metric?.avgTicket)}</td>
+  </tr>`;
+  els.diagnosis.innerHTML = `${title}
+    <p class="diagnosis-headline">${txt(headline)}</p>
+    <dl class="diagnosis-drivers">
+      <div><dt>${txt("实收变化")}</dt><dd>${money(report.change?.revenue, true)}</dd></div>
+      <div><dt>${txt("订单量贡献")}</dt><dd>${money(drivers.orders, true)}</dd></div>
+      <div><dt>${txt("客单价贡献")}</dt><dd>${money(drivers.avgTicket, true)}</dd></div>
+    </dl>
+    <details>
+      <summary>${txt("核对日期和算法")}</summary>
+      <div class="diagnosis-table-wrap">
+        <table class="diagnosis-table"><thead><tr>
+          <th scope="col">${txt("对比时段")}</th><th scope="col">${txt("实收金额")}</th>
+          <th scope="col">${txt("订单数")}</th><th scope="col">${txt("客单价")}</th>
+        </tr></thead><tbody>
+          ${line("基期", comparison.baseline, metrics.baseline)}
+          ${line("本期", comparison.current, metrics.current)}
+        </tbody></table>
+      </div>
+      <p class="diagnosis-muted">${txt("订单量贡献 = 订单数变化 × 两期平均客单价；客单价贡献 = 客单价变化 × 两期平均订单数。两项相加等于实收变化，不是因果结论。")}</p>
+    </details>`;
 }
 
 function setLoading(isLoading) {
@@ -676,18 +804,18 @@ function render(data) {
   renderAlerts(data.alerts);
   renderExecSummary(data);
   renderKpis(data.kpis);
-  renderLegend(els.legendDaily, [
-    [t("实收金额"), PALETTE.revenue],
-    [t("净利润估算"), PALETTE.profit],
-    [t("损耗价值"), PALETTE.loss],
-    [t("储值卡充值"), PALETTE.card],
-  ]);
-  renderMultiLine(els.dailyChart, data.daily, [
-    { key: "实收金额", color: PALETTE.revenue },
-    { key: "净利润估算", color: PALETTE.profit },
-    { key: "损耗价值", color: PALETTE.loss },
+  const salesUnavailable = kpiUnavailability(data, "revenue");
+  const lossUnavailable = kpiUnavailability(data, "loss");
+  const dailySeries = [
+    { key: "实收金额", color: PALETTE.revenue, unavailable: salesUnavailable },
+    { key: "净利润估算", color: PALETTE.profit, unavailable: salesUnavailable },
+    { key: "损耗价值", color: PALETTE.loss, unavailable: lossUnavailable },
     { key: "储值卡充值", color: PALETTE.card },
-  ], { benchmark: data.weekendVsWeekday });
+  ].filter((series) => !series.unavailable);
+  renderLegend(els.legendDaily, dailySeries.map(({ key, color }) => [t(key), color]));
+  renderMultiLine(els.dailyChart, data.daily, dailySeries, {
+    benchmark: salesUnavailable ? null : data.weekendVsWeekday,
+  });
   renderPospalOverview(data.pospalOverview);
   renderHourChart(data.hourly);
   renderDaypartingGuide(data);
@@ -706,7 +834,16 @@ function render(data) {
   renderProductTable(data.topProducts);
   renderProfitRanking(data.profitByProduct);
   renderProductBCG(data.topProducts, data.profitByProduct, data.slowMovers, data.productABC);
-  renderBars(els.lossList, data.lossReasons, "报损原因", "报损金额", "danger");
+  if (lossUnavailable) {
+    for (const el of [els.lossList, els.lossReasonTable, els.lossByCategory, els.lossAnomaly]) {
+      if (el) el.innerHTML = empty(lossUnavailable);
+    }
+  } else {
+    renderBars(els.lossList, data.lossReasons, "报损原因", "报损金额", "danger");
+    renderLossReasonTable(data.lossByReason);
+    renderLossByCategory(data.lossByCategory);
+    renderLossAnomaly(data.lossDailyAnomaly);
+  }
   renderLegend(els.legendCard, [
     [t("充值总金额"), PALETTE.revenue],
     [t("储值卡消费"), PALETTE.card],
@@ -716,21 +853,18 @@ function render(data) {
     { key: "储值卡消费总金额", color: PALETTE.card },
   ], { showArea: true });
   renderRechargeTable(data.recharge);
-  renderLossReasonTable(data.lossByReason);
   // Cumulative + mined-from-app
-  renderCumulative(data.cumulative);
+  renderCumulative(data.cumulative, data);
   renderOrderHeatmap(data.orderHeatmap);
   renderHourPeriod(data.hourPeriod);
   renderHighValue(data.highValueOrders);
   renderTicketChart(data.ticketDistribution);
-  renderLossByCategory(data.lossByCategory);
   renderCardSummary(data.cardSummary);
   // Business insights
   renderHeatmap(data.weekdayPattern);
   renderWeekdayBars(data.weekendVsWeekday);
   renderCategoryMargin(data.categoryMargin);
   renderEfficiency(data.efficiency);
-  renderLossAnomaly(data.lossDailyAnomaly);
   renderCardNetChart(data.cardNet);
   renderAbcSummary(data.productABC);
   renderAbcTable(data.productABC);
@@ -757,6 +891,8 @@ function renderExecSummary(data) {
   }
   els.execSummary.classList.remove("hidden");
   const kpis = data.kpis;
+  const revenueStatus = kpiUnavailability(data, "revenue");
+  const lossStatusText = kpiUnavailability(data, "loss");
   const rev = Number(kpis.revenue) || 0;
   const loss = Number(kpis.loss) || 0;
   const totalBase = rev + loss;
@@ -792,14 +928,18 @@ function renderExecSummary(data) {
             <span class="exec-icon">💰</span>
             <strong>营收与产出节奏</strong>
           </div>
-          <p>当期实收 <strong>${escapeHtml(money(rev))}</strong>，周末日均产出是工作日的 <strong>${escapeHtml(ratio)} 倍</strong>。主力吸金王为 <em>「${escapeHtml(topProdName)}」</em>。</p>
+          ${revenueStatus
+            ? `<p>${escapeHtml(revenueStatus)}</p>`
+            : `<p>当期实收 <strong>${escapeHtml(money(rev))}</strong>，周末日均产出是工作日的 <strong>${escapeHtml(ratio)} 倍</strong>。主力吸金王为 <em>「${escapeHtml(topProdName)}」</em>。</p>`}
         </div>
         <div class="exec-item">
           <div class="exec-item-title">
             <span class="exec-icon">🛡️</span>
             <strong>控损与健康度</strong>
           </div>
-          <p>综合报损率 <strong>${escapeHtml(lossPct)}%</strong>（<span class="exec-status-pill ${lossStatus.cls}">${lossStatus.text}</span>），报损累计 <strong>${escapeHtml(money(loss))}</strong>。</p>
+          ${lossStatusText || revenueStatus
+            ? `<p>${escapeHtml(lossStatusText || revenueStatus)}</p>`
+            : `<p>综合报损率 <strong>${escapeHtml(lossPct)}%</strong>（<span class="exec-status-pill ${lossStatus.cls}">${lossStatus.text}</span>），报损累计 <strong>${escapeHtml(money(loss))}</strong>。</p>`}
         </div>
         <div class="exec-item">
           <div class="exec-item-title">
@@ -856,6 +996,7 @@ function renderKpis(kpis) {
   const items = [
     {
       label: t("净利润估算"),
+      unavailable: kpiUnavailability(data, "revenue"),
       value: money(netProfit),
       cls: "kpi-profit",
       suffix: "Net profit",
@@ -867,6 +1008,7 @@ function renderKpis(kpis) {
     },
     {
       label: t("实收金额"),
+      unavailable: kpiUnavailability(data, "revenue"),
       value: money(revenue),
       cls: "kpi-revenue",
       suffix: "Revenue",
@@ -877,6 +1019,7 @@ function renderKpis(kpis) {
     },
     {
       label: t("订单数"),
+      unavailable: kpiUnavailability(data, "orders"),
       value: number(orders),
       cls: "kpi-orders",
       suffix: "Orders",
@@ -887,6 +1030,7 @@ function renderKpis(kpis) {
     },
     {
       label: t("客单价"),
+      unavailable: kpiUnavailability(data, "avgTicket"),
       value: decimalFmt.format(avgTicket),
       cls: "kpi-ticket",
       suffix: "Avg ticket",
@@ -897,6 +1041,7 @@ function renderKpis(kpis) {
     },
     {
       label: t("综合报损率"),
+      unavailable: kpiUnavailability(data, "loss") || kpiUnavailability(data, "revenue"),
       value: percentFmt.format(lossRate),
       cls: `kpi-loss ${lossHealthCls}`,
       suffix: "Loss rate",
@@ -919,22 +1064,31 @@ function renderKpis(kpis) {
   els.kpis.innerHTML = items
     .map((k) => {
       let deltaHtml = "";
-      if (k.hasDelta && k.delta && k.delta.delta !== undefined) {
+      if (!k.unavailable && k.hasDelta && k.delta && k.delta.delta !== undefined) {
         const d = k.delta.delta;
-        const trend = k.delta.trend;
-        const arrow = trend === "up" ? "▲" : trend === "down" ? "▼" : "→";
-        const cls = trend === "up" ? "up" : trend === "down" ? "down" : "flat";
-        const sign = d > 0 ? "+" : "";
-        deltaHtml = `<span class="kpi-delta ${cls}">${arrow} ${escapeHtml(sign)}${escapeHtml(percentFmt.format(d))}<em>后半月</em></span>`;
+        if (!Number.isFinite(d)) {
+          deltaHtml = `<span class="kpi-delta flat">${escapeHtml(t("暂无可比数据"))}</span>`;
+        } else {
+          const trend = k.delta.trend;
+          const arrow = trend === "up" ? "▲" : trend === "down" ? "▼" : "→";
+          const cls = trend === "up" ? "up" : trend === "down" ? "down" : "flat";
+          const sign = d > 0 ? "+" : "";
+          const label = t(deltas.basis === "yesterday" ? "较前一日" : "等长时段对比");
+          const ranges = deltas.comparison;
+          const dates = ranges?.baseline && ranges?.current
+            ? `${ranges.baseline.dateFrom} – ${ranges.baseline.dateTo} → ${ranges.current.dateFrom} – ${ranges.current.dateTo}`
+            : deltas.basisDate || "";
+          deltaHtml = `<span class="kpi-delta ${cls}" title="${escapeHtml(dates)}">${arrow} ${escapeHtml(sign)}${escapeHtml(percentFmt.format(d))}<em>${escapeHtml(label)}</em></span>`;
+        }
       }
       const tooltipHtml = k.tooltip
         ? `<button class="kpi-info" type="button" aria-label="查看计算公式" data-tooltip="${escapeHtml(k.tooltip)}" title="${escapeHtml(k.tooltip)}">?</button>`
         : "";
-      const subHtml = k.subText ? `<span class="kpi-subtext">${escapeHtml(k.subText)}</span>` : "";
+      const subHtml = k.subText ? `<span class="kpi-subtext">${escapeHtml(k.unavailable || k.subText)}</span>` : "";
       return `
         <article class="kpi ${k.cls} weight-${k.weight}">
           <span class="kpi-label">${escapeHtml(k.label)}${tooltipHtml}</span>
-          <strong class="kpi-value" data-counter="${Number((kpis.netProfit && k.cls.includes('kpi-profit')) ? kpis.netProfit : 0)}">${escapeHtml(k.value)}</strong>
+          <strong class="kpi-value" data-counter="${Number((!k.unavailable && kpis.netProfit && k.cls.includes('kpi-profit')) ? kpis.netProfit : 0)}">${escapeHtml(k.unavailable ? "—" : k.value)}</strong>
           <span class="kpi-suffix">
             <span class="kpi-suffix-label">${escapeHtml(k.suffix)}</span>
             ${deltaHtml}
@@ -944,6 +1098,16 @@ function renderKpis(kpis) {
       `;
     })
     .join("");
+}
+
+function kpiUnavailability(data, key) {
+  const status = data.metricQuality?.[key]?.status;
+  if (!status || status === "available" || status === "empty") return "";
+  const labels = {
+    missing: "缺少报表", invalid: "数据异常", unverified: "数据未核验",
+    not_applicable: "不适用",
+  };
+  return t(labels[status] || "数据不可用");
 }
 
 function renderAlerts(alerts) {
@@ -1715,19 +1879,22 @@ function renderRechargeTable(rows) {
    CUMULATIVE & MINED-FROM-APP
    ============================================================ */
 
-function renderCumulative(cum) {
+function renderCumulative(cum, data = {}) {
   if (!cum) {
     els.cumulative.innerHTML = "";
     disposeChart(els.cumChart);
     return;
   }
+  const revenueStatus = kpiUnavailability(data, "revenue");
+  const ordersStatus = kpiUnavailability(data, "orders");
+  const lossStatus = kpiUnavailability(data, "loss");
   const items = [
-    { label: t("商品总价累计"), value: money(cum["商品总价累计"]), cls: "cum-gross" },
-    { label: t("实收金额累计"), value: money(cum["实收金额累计"]), cls: "cum-rev" },
-    { label: t("订单笔数累计"), value: number(cum["订单笔数累计"]), cls: "cum-orders" },
-    { label: t("损耗价值累计"), value: money(cum["损耗价值累计"]), cls: "cum-loss" },
-    { label: t("净利润累计"), value: money(cum["净利润累计"]), cls: cum["净利润累计"] >= 0 ? "cum-profit-pos" : "cum-profit-neg" },
-    { label: t("总净利润率"), value: `${(cum["总净利润率"] || 0).toFixed(1)}%`, cls: "cum-margin" },
+    { label: t("商品总价累计"), value: revenueStatus || money(cum["商品总价累计"]), cls: "cum-gross" },
+    { label: t("实收金额累计"), value: revenueStatus || money(cum["实收金额累计"]), cls: "cum-rev" },
+    { label: t("订单笔数累计"), value: ordersStatus || number(cum["订单笔数累计"]), cls: "cum-orders" },
+    { label: t("损耗价值累计"), value: lossStatus || money(cum["损耗价值累计"]), cls: "cum-loss" },
+    { label: t("净利润累计"), value: revenueStatus || money(cum["净利润累计"]), cls: cum["净利润累计"] >= 0 ? "cum-profit-pos" : "cum-profit-neg" },
+    { label: t("总净利润率"), value: revenueStatus || `${(cum["总净利润率"] || 0).toFixed(1)}%`, cls: "cum-margin" },
   ];
   els.cumulative.innerHTML = items
     .map(
@@ -1740,7 +1907,7 @@ function renderCumulative(cum) {
     )
     .join("");
 
-  const series = cum["series"] || [];
+  const series = revenueStatus ? [] : cum["series"] || [];
   if (!series.length) {
     disposeChart(els.cumChart);
     els.cumChart.innerHTML = empty("暂无数据");

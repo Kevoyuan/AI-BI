@@ -4,6 +4,27 @@ The dashboard reads live or cached POS exports. It does not load sales data from
 the monthly SQLite demo databases. SQLite is limited to local financial
 parameters and standalone demo generation.
 
+## Core metric contract
+
+The dashboard publishes `kpis` and `metricQuality` together for net sales,
+orders, average order value, and recorded write-offs. A missing or unreadable
+report, invalid input, or unverified absence yields `null`, not zero. A
+well-formed, empty report can yield zero; a zero-count period has no average
+order value. Older cached reports without quality evidence are not treated as
+verified empty. Signed refunds are included in net sales; orders count
+distinct source transaction IDs, including separately identified refunds.
+
+The privacy filter assigns order labels per monthly bundle. Multi-month
+reads qualify those labels by bundle before aggregation and use the same
+namespace for detail joins. That avoids collisions between anonymous labels;
+it does not assert that production IDs are globally unique or infer a link
+between different-month transactions.
+
+`meta` contains source kind, per-bundle capture times, store timezone, and
+currency. Capture timestamps describe the inputs since they were cached, not
+a promise that the period is complete. A dashboard response also includes a
+`snapshotId` for referring to exactly that rendered version in chat.
+
 ## Runtime dashboard path
 
 ```text

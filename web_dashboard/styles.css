@@ -5882,3 +5882,27 @@ input[type="date"] {
     grid-template-columns: 1fr;
   }
 }
+
+
+/* Small, auditable diagnosis above the existing operating scorecard. */
+.sample-demo { width: 100%; margin-top: 12px; }
+.sample-demo[aria-pressed="true"] { border-color: var(--gold); color: var(--gold-soft); }
+.revenue-diagnosis:empty { display: none; }
+.revenue-diagnosis {
+  margin-bottom: 16px;
+  padding: clamp(14px, 2vw, 22px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--panel);
+}
+.revenue-diagnosis h3 { margin: 0 0 8px; color: var(--gold-soft); font-size: .85rem; }
+.diagnosis-headline { margin: 0; font-size: clamp(1.05rem, 2vw, 1.4rem); font-weight: 650; }
+.diagnosis-drivers { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 8px; margin: 14px 0; }
+.diagnosis-drivers div { background: var(--panel-2); border-radius: var(--radius-sm); padding: 10px 12px; min-width: 0; }
+.diagnosis-drivers dt, .diagnosis-muted, .diagnosis-table small { color: var(--muted); font-size: .82rem; }
+.diagnosis-drivers dd { margin: 4px 0 0; font-family: var(--mono); overflow-wrap: anywhere; }
+.revenue-diagnosis summary { cursor: pointer; color: var(--gold-soft); }
+.diagnosis-table-wrap { overflow-x: auto; margin-block: 10px; }
+.diagnosis-table { border-collapse: collapse; width: 100%; font-size: .86rem; }
+.diagnosis-table th, .diagnosis-table td { text-align: start; padding: 7px; border-bottom: 1px solid var(--line-soft); }
+.diagnosis-table small { display: block; font-weight: normal; }

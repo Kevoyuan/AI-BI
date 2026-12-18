@@ -116,6 +116,13 @@ def get_cached(query: DashboardQuery) -> dict | None:
         return _view(entry)
 
 
+def _fixed_sample(payload: dict | None) -> bool:
+    return (
+        (payload or {}).get("meta", {}).get("sourceKind") == "bundled_sample"
+        and not (os.environ.get("POSPAL_USER", "").strip() and os.environ.get("POSPAL_PASSWORD"))
+    )
+
+
 def get(
     query: DashboardQuery,
     *,
@@ -136,12 +143,15 @@ def get(
             _prune_locked()
         now = time.time()
 
+        if _fixed_sample(entry.payload):
+            return STALE, _view(entry)
+
         if refresh:
             # Pull-to-refresh: return the current numbers right away and let
             # the background thread swap in fresh ones.
             _maybe_spawn(key, entry, query, force_refresh=True, now=now)
             if entry.payload is not None:
-                return READY, _view(entry)
+                return STALE, _view(entry)
             return BUILDING, None
 
         if entry.building:
@@ -248,7 +258,7 @@ def _build(
         "看板缓存就绪 %s（%.1fs, stale=%s）", query.label(), _last_build_seconds, stale
     )
 
-    if not stale or force_refresh:
+    if not stale or force_refresh or _fixed_sample(payload):
         with _lock:
             entry = _entries.get(key)
             if entry is not None:
@@ -258,9 +268,10 @@ def _build(
     # Phase 2: provisional numbers are on screen, now do the real download.
     try:
         fresh = get_dashboard_payload(query, force_refresh=True)
-        _store(key, query, fresh, False)
+        fresh_is_stale = bool(fresh.get("meta", {}).get("dataStale"))
+        _store(key, query, fresh, fresh_is_stale)
         _last_build_seconds = time.time() - started
-        logger.info("看板后台刷新完成 %s（%.1fs）", query.label(), _last_build_seconds)
+        logger.info("看板后台刷新结束 %s（%.1fs, stale=%s）", query.label(), _last_build_seconds, fresh_is_stale)
     except Exception as exc:  # noqa: BLE001
         logger.warning("看板后台刷新失败，保留陈旧数据 %s: %s", query.label(), exc)
         with _lock:

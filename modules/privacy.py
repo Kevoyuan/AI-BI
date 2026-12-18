@@ -84,6 +84,7 @@ def sanitize_live_data(live: Any) -> Any:
         field: sanitize_frame(getattr(live, field, None), mappings)
         for field in fields
     }
-    if hasattr(live, "source"):
-        values["source"] = getattr(live, "source", "unknown")
+    for attribute in ("source", "metric_quality", "order_namespace", "data_sources"):
+        if hasattr(live, attribute):
+            values[attribute] = getattr(live, attribute)
     return type(live)(**values)

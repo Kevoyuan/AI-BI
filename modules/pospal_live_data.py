@@ -27,10 +27,11 @@ import shutil
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
-from datetime import date, datetime
+from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Dict, Tuple
+from typing import Any, Dict, Tuple
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -69,6 +70,10 @@ class LivePospalData:
     cards_detail: pd.DataFrame
     sales_detail: pd.DataFrame
     payments: pd.DataFrame = field(default_factory=pd.DataFrame)
+    metric_quality: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Sanitized order labels are local to a bundle, not sender-assigned global IDs.
+    order_namespace: str | None = None
+    data_sources: tuple[Dict[str, str], ...] = ()
 
 
 # (year, month) -> (cached_at_epoch, LivePospalData, archived_flag).
@@ -129,6 +134,9 @@ def _clone_live(live: LivePospalData) -> LivePospalData:
         cards_detail=live.cards_detail.copy(deep=True),
         sales_detail=live.sales_detail.copy(deep=True),
         payments=live.payments.copy(deep=True),
+        metric_quality=deepcopy(live.metric_quality),
+        order_namespace=live.order_namespace,
+        data_sources=deepcopy(live.data_sources),
     )
 
 
@@ -228,7 +236,7 @@ def fetch_live_pospal_data(
             return _clone_live(fresh[1])
 
         try:
-            live = sanitize_live_data(_download_month(year, month))
+            live = _sanitize_month(_download_month(year, month), year, month)
         except Exception:
             if fresh is not None:
                 logger.exception(
@@ -238,6 +246,7 @@ def fetch_live_pospal_data(
             raise
 
         cached_at = time.time()
+        live = replace(live, data_sources=(_source_entry("pospal", year, month, cached_at),))
         archived = (year, month) in _ARCHIVE_MONTHS
         _MONTHLY_CACHE[key] = (cached_at, live, archived)
         _save_disk_cache(year, month, cached_at, live, archived=archived)
@@ -272,8 +281,20 @@ def _legacy_pickle_path(year: int, month: int) -> Path:
     return REPORT_CACHE_DIR / f"{year:04d}-{month:02d}.pickle"
 
 
+def _sanitize_month(live: LivePospalData, year: int, month: int) -> LivePospalData:
+    return replace(sanitize_live_data(live), order_namespace=f"TXN-{year:04d}-{month:02d}")
+
+
+def _source_entry(kind: str, year: int, month: int, captured_at: float) -> Dict[str, str]:
+    return {
+        "kind": kind,
+        "period": f"{year:04d}-{month:02d}",
+        "capturedAt": datetime.fromtimestamp(captured_at, tz=timezone.utc).isoformat(),
+    }
+
+
 def _sanitize_entry(
-    entry: Tuple[float, LivePospalData, bool]
+    entry: Tuple[float, LivePospalData, bool], year: int, month: int,
 ) -> Tuple[float, LivePospalData, bool]:
     """Re-apply the privacy boundary to a cache entry loaded from disk.
 
@@ -282,7 +303,10 @@ def _sanitize_entry(
     sanitised at build time but cannot be verified at runtime.
     """
     cached_at, live, archived = entry
-    return cached_at, sanitize_live_data(live), archived
+    verified = _sanitize_month(live, year, month)
+    if not verified.data_sources:
+        verified = replace(verified, data_sources=(_source_entry("legacy_cache", year, month, cached_at),))
+    return cached_at, verified, archived
 
 
 def _load_disk_cache(
@@ -297,7 +321,7 @@ def _load_disk_cache(
     """
     cached = _load_parquet_cache(year, month)
     if cached is not None:
-        return _sanitize_entry(cached)
+        return _sanitize_entry(cached, year, month)
     legacy = _load_legacy_pickle(year, month)
     if legacy is None:
         return None
@@ -309,15 +333,16 @@ def _load_disk_cache(
             _legacy_pickle_path(year, month).unlink(missing_ok=True)
         except OSError:
             pass
-    return _sanitize_entry((cached_at, live, archived))
+    return _sanitize_entry((cached_at, live, archived), year, month)
 
 
 def _load_parquet_cache(
-    year: int, month: int
+    year: int, month: int, *, bundled_only: bool = False,
 ) -> Tuple[float, LivePospalData, bool] | None:
-    candidate_dirs = [
+    bundled_dir = PROJECT_ROOT / "prewarmed_cache" / "pospal-months" / f"{year:04d}-{month:02d}"
+    candidate_dirs = [bundled_dir] if bundled_only else [
         REPORT_CACHE_DIR / f"{year:04d}-{month:02d}",
-        PROJECT_ROOT / "prewarmed_cache" / "pospal-months" / f"{year:04d}-{month:02d}",
+        bundled_dir,
         PROJECT_ROOT / ".cache" / "pospal-months" / f"{year:04d}-{month:02d}",
     ]
     for path in candidate_dirs:
@@ -331,12 +356,26 @@ def _load_parquet_cache(
             frames = {
                 field: pd.read_parquet(path / f"{field}.parquet") for field in _LIVE_FIELDS
             }
-            live = LivePospalData(**frames)
-            return float(meta["cached_at"]), live, bool(meta.get("archived", False))
+            captured_at = float(meta["cached_at"])
+            sources = meta.get("data_sources")
+            if path == bundled_dir:
+                sources = [_source_entry("bundled_sample", year, month, captured_at)]
+            live = LivePospalData(
+                **frames, metric_quality=meta.get("metric_quality") or {},
+                data_sources=tuple(sources or [_source_entry("legacy_cache", year, month, captured_at)]),
+            )
+            return captured_at, live, bool(meta.get("archived", False))
         except Exception:
             logger.warning("忽略无法读取的银豹月报缓存: %s", path, exc_info=True)
-            continue
     return None
+
+
+def load_bundled_sample(year: int, month: int) -> LivePospalData:
+    """Load only versioned public fixture files, not a local/live report for that month."""
+    entry = _load_parquet_cache(year, month, bundled_only=True)
+    if entry is None:
+        raise FileNotFoundError(f"Missing bundled sample: {year:04d}-{month:02d}")
+    return _sanitize_entry(entry, year, month)[1]
 
 
 def _load_legacy_pickle(
@@ -406,6 +445,8 @@ def _save_disk_cache(
             "version": CACHE_FORMAT_VERSION,
             "cached_at": cached_at,
             "archived": bool(archived),
+            "metric_quality": getattr(live, "metric_quality", {}),
+            "data_sources": getattr(live, "data_sources", ()),
         }
         with (temp_path / "meta.json").open("w", encoding="utf-8") as handle:
             json.dump(meta, handle, ensure_ascii=False)
@@ -442,7 +483,7 @@ def archive_month(year: int, month: int) -> bool:
             cached = disk_cached
             _MONTHLY_CACHE[key] = disk_cached
         if cached is None:
-            live = _download_month(year, month)
+            live = _sanitize_month(_download_month(year, month), year, month)
             cached_at = now
         else:
             cached_at, live, _archived = cached
@@ -497,9 +538,87 @@ def month_cache_ttl(year: int, month: int) -> int:
     return _cache_ttl_seconds(year, month)
 
 
+# Validate metrics against their raw reports before applying legacy display normalizers.
+# Keep filenames and row counts as evidence; never copy invalid input cells into API metadata.
+_SALES_REPORT = "商品销售流水.xlsx"
+_LOSS_REPORT = "商品报损记录.xls"
+_CORE_METRIC_REPORTS = {
+    "revenue": ("sales", _SALES_REPORT, "销售时间", "实收金额", "number"),
+    "orders": ("sales", _SALES_REPORT, "销售时间", "流水号", "id"),
+    "loss": ("loss", _LOSS_REPORT, "审核时间", "报损金额", "number"),
+}
+
+
+def _metric_check(frame: pd.DataFrame, report: str, date_column: str, value_column: str,
+                  kind: str, *, legacy: bool = False) -> Dict[str, Any]:
+    source = "normalized_cache" if legacy else "raw_report"
+    evidence = {"report": report, "verification": source, "checkedRows": len(frame)}
+    if legacy and frame.empty:
+        return {**evidence, "status": "unverified", "reason": "legacy_empty_without_manifest"}
+    missing = [column for column in (date_column, value_column) if column not in frame]
+    if missing:
+        return {**evidence, "status": "invalid", "reason": "missing_required_columns", "fields": missing}
+    if frame.empty:
+        return {**evidence, "status": "empty", "reason": "validated_empty_report"}
+    bad_dates = pd.to_datetime(frame[date_column], errors="coerce").isna()
+    if kind == "number":
+        numeric = pd.to_numeric(frame[value_column], errors="coerce")
+        bad_values = numeric.isna() | numeric.isin([float("inf"), -float("inf")])
+    else:
+        text = frame[value_column].astype("string").str.strip().str.lower()
+        bad_values = text.isna() | text.isin(["", "-", "—", "nan", "none", "null", "nat"])
+    invalid = bad_dates | bad_values
+    if invalid.any():
+        return {**evidence, "status": "invalid", "reason": "invalid_required_values",
+                "badRows": int(invalid.sum()),
+                "fields": ([date_column] if bad_dates.any() else []) +
+                          ([value_column] if bad_values.any() else [])}
+    return {**evidence, "status": "available"}
+
+
+def core_metric_quality(live: LivePospalData) -> Dict[str, Dict[str, Any]]:
+    """Return recorded checks, or validate what can still be established in old caches."""
+    recorded = live.metric_quality
+    result = {}
+    for key, (field, report, dcol, vcol, kind) in _CORE_METRIC_REPORTS.items():
+        if key in recorded:
+            result[key] = deepcopy(recorded[key])
+        else:
+            frame = getattr(live, field)
+            if dcol not in frame:
+                # The normalized data contract exposes calendar columns to consumers.
+                dcol = "日期" if field == "sales" else "调整日期"
+            result[key] = _metric_check(frame, report, dcol, vcol, kind, legacy=True)
+    return result
+
+
+def _read_core_report(path: Path, field: str, marker_col: str) -> Tuple[pd.DataFrame, Dict[str, Dict[str, Any]]]:
+    frame = pd.DataFrame()
+    reason = None
+    status = "invalid"
+    if not path.exists():
+        status, reason = "missing", "report_not_found"
+    else:
+        try:
+            frame = _drop_total_rows(pd.read_excel(path, dtype={"流水号": "string"}), marker_col)
+        except Exception:
+            logger.warning("核心银豹报表无法读取: %s", path.name, exc_info=True)
+            reason = "unreadable_report"
+    checks = {}
+    for key, (source_field, report, dcol, vcol, kind) in _CORE_METRIC_REPORTS.items():
+        if source_field == field:
+            checks[key] = (
+                {"report": report, "verification": "raw_report", "status": status, "reason": reason}
+                if reason else _metric_check(frame, report, dcol, vcol, kind)
+            )
+    return frame, checks
+
+
 def load_report_directory(report_dir: Path) -> LivePospalData:
-    sales = _load_sales(report_dir / "商品销售流水.xlsx")
-    loss = _load_loss(report_dir / "商品报损记录.xls")
+    raw_sales, sales_checks = _read_core_report(report_dir / _SALES_REPORT, "sales", "流水号")
+    raw_loss, loss_checks = _read_core_report(report_dir / _LOSS_REPORT, "loss", "序号")
+    sales = _parse_sales_report(raw_sales)
+    loss = _parse_loss_report(raw_loss)
     cards = _load_cards(report_dir / "储值卡数据统计.xls")
     cards_detail = _load_cards_detail(report_dir / "充值明细.xls")
     sales_detail = _load_sales_detail(report_dir / "销售流水单据.xlsx")
@@ -511,6 +630,7 @@ def load_report_directory(report_dir: Path) -> LivePospalData:
         cards_detail=cards_detail,
         sales_detail=sales_detail,
         payments=payments,
+        metric_quality={**sales_checks, **loss_checks},
     )
 
 
@@ -526,12 +646,12 @@ def _load_payments(path: Path) -> pd.DataFrame:
     return df[df["日期"].notna()].copy()
 
 
-def _load_sales(path: Path) -> pd.DataFrame:
-    df = _read_excel(path)
-    if df.empty:
-        return df
-
-    df = _drop_total_rows(df, "流水号")
+def _parse_sales_report(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty or "销售时间" not in df:
+        return pd.DataFrame()
+    for col in ("流水号", "商品分类", "商品名称"):
+        if col not in df:
+            df[col] = pd.NA
     df["销售时间"] = pd.to_datetime(df.get("销售时间"), errors="coerce")
     for col in ["销售数量", "商品总价", "实收金额", "商品原价", "成本", "利润"]:
         df[col] = _number_series(df, col)
@@ -544,7 +664,7 @@ def _load_sales(path: Path) -> pd.DataFrame:
 
 
 def _load_sales_detail(path: Path) -> pd.DataFrame:
-    df = _read_excel(path)
+    df = _read_excel(path, dtype={"流水号": "string"})
     if df.empty:
         return df
 
@@ -559,14 +679,9 @@ def _load_sales_detail(path: Path) -> pd.DataFrame:
     return df
 
 
-def _load_loss(path: Path) -> pd.DataFrame:
-    df = _read_excel(path)
-    if df.empty:
-        return df
-
-    df = _drop_total_rows(df, "序号")
-    if df.empty:
-        return df
+def _parse_loss_report(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty or "审核时间" not in df:
+        return pd.DataFrame()
 
     df = df.rename(columns={"数量": "报废数量"})
     df["审核时间"] = pd.to_datetime(df.get("审核时间"), errors="coerce")
@@ -606,10 +721,10 @@ def _load_cards_detail(path: Path) -> pd.DataFrame:
     return df
 
 
-def _read_excel(path: Path) -> pd.DataFrame:
+def _read_excel(path: Path, **options: Any) -> pd.DataFrame:
     if not path.exists() or path.stat().st_size == 0:
         return pd.DataFrame()
-    return pd.read_excel(path)
+    return pd.read_excel(path, **options)
 
 
 def _drop_total_rows(df: pd.DataFrame, marker_col: str) -> pd.DataFrame:
